@@ -501,7 +501,7 @@
 const INITIAL_TAB = {{ (initial_tab or "work") | tojson }};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const STATUS = ["大门进","等待入磅","入磅中","卸货","出磅中","大门出"];
+const STATUS = ["大门进","等待入磅","入磅中","卸货","装卸中","出磅中","大门出"];
 const ANCHOR_CN = {gate_in:"进园确认",weigh_in:"入磅确认",unload_done:"卸货完成",gate_out:"离场确认",reviewed:"已复核"};
 let COLOR_MAP = {yellow:"黄色",orange:"橙色",green:"绿色",gray:"灰色",red:"红色",blue:"蓝色",white:"白色",golden:"金色",brown:"棕色",black:"黑色"};
 let TYPE_MAP = {sedan:"轿车",suv:"SUV",van:"厢式车",hatchback:"两厢车",mpv:"MPV",pickup:"皮卡",bus:"客车",truck:"货车",estate:"旅行车"};
@@ -629,7 +629,7 @@ function renderQueue() {
       return `<div class="q-card order-only ${active}" onclick="selectQueueItem(${i})">
         <div>
           <div style="font-weight:600">${esc(it.order_id)} <span class="badge blue">${esc(it.plate || "无牌")}</span></div>
-          <div class="kbd">${it.capture_count || 0}张 · ${esc((it.last_event_time || "").slice(5, 16))} · ${esc(it.reason || "")}</div>
+          <div class="kbd">${it.capture_count || 0}张 · ${esc((it.last_event_time || "").slice(5, 16))} · ${it.progress_status ? `状态：${esc(it.progress_status)}${it.progress_assumed ? "(推定)" : ""}` : esc(it.reason || "")}</div>
         </div></div>`;
     }
     const cid = it.capture_id;
@@ -743,8 +743,9 @@ function renderCurrentSide() {
   renderCurrentImg();
 
   const reasons = [x.plate_match_reason, x.status_reason].filter(Boolean).join(" | ");
+  const stText = x.progress_status ? ` · 状态：${x.progress_status}${x.progress_assumed ? "(推定)" : ""}` : "";
   $("curMetaLine").textContent =
-    `${x.park || "未标园"} · 订单 ${x.order_id || "—"} · ${x.stage || ""} · ${x.capture_time || "时间未知"} · ${x.recognition_source || "未识牌"}${reasons ? " · " + reasons : ""}`;
+    `${x.park || "未标园"} · 订单 ${x.order_id || "—"} · ${x.stage || ""} · ${x.capture_time || "时间未知"}${stText} · ${x.recognition_source || "未识牌"}${reasons ? " · " + reasons : ""}`;
 
   // 同帧多车实例一键切主车
   const extraInsts = (S.labelMeta?.instances || []).filter(i => i.instance_index > 0);

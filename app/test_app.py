@@ -931,7 +931,7 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertEqual(cams[5], "大门抓拍出")
 
     def test_warehouse_snap_confirms_unloading(self):
-        # 入磅仅 2 分钟后拍到仓库抓拍（CK），即使未到 weigh_min 也应实锤「卸货」
+        # 1) 真实订单内：入磅仅 2 分钟后拍到仓库抓拍（CK），按订单既有状态体系实锤「卸货」
         events = [
             ("2026-11-10 09:00:00", "入磅", ""),
             ("2026-11-10 09:02:00", "抓拍", "unload"),
@@ -939,6 +939,37 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         info = server.compute_progress_status(events, now=datetime(2026, 11, 10, 9, 3, 0))
         self.assertEqual(info["progress_status"], "卸货")
         self.assertFalse(info["progress_assumed"])
+
+        # 真实订单内的 CK 抓拍也按订单既有状态机推导（不强行覆盖为装卸中）
+        in_order_caps = [
+            {"id": 90, "order_id": "ORD1", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-11-10 09:00:00", "osd_camera": "", "capture_status": "vehicle"},
+            {"id": 91, "order_id": "ORD1", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-10 09:02:00", "osd_camera": "仓库抓拍", "capture_status": "vehicle"},
+        ]
+        server.attach_capture_statuses(in_order_caps)
+        self.assertEqual(in_order_caps[0]["progress_status"], "入磅中")
+        self.assertEqual(in_order_caps[1]["progress_status"], "卸货")
+
+        # 2) 未归入真实订单（未关联图片）的 CK / 仓库抓拍，状态直接为「装卸中」
+        caps = [
+            {"id": 101, "order_id": "未关联图片", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-10 09:05:00", "osd_camera": "仓库抓拍",
+             "capture_status": "vehicle"},
+            {"id": 102, "order_id": "未关联图片", "park": "P1", "stage": "抓拍",
+             "capture_time": "", "osd_camera": "CK01", "capture_status": "no_vehicle"},
+        ]
+        server.attach_capture_statuses(caps)
+        self.assertEqual(caps[0]["progress_status"], "装卸中")
+        self.assertFalse(caps[0]["progress_assumed"])
+        self.assertEqual(caps[1]["progress_status"], "装卸中")
+        self.assertFalse(caps[1]["progress_assumed"])
+
+        # 3) 前端状态徽章带「状态：」前缀且支持「装卸中」配色
+        from pathlib import Path
+        html = (Path(__file__).resolve().parent / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("状态：${st}", html)
+        self.assertIn('"装卸中": "purple"', html)
 
 
 if __name__ == "__main__":

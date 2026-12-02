@@ -726,10 +726,10 @@
     // 订单进度状态徽章配色：入磅/出磅称重作业用绿（进行中），等待用琥珀，
     // 大门进出用蓝，卸货紫，大门出为终态用默认灰弱化
     const statusColor = {"大门进": "blue", "等待入磅": "amber", "入磅中": "green",
-                         "卸货": "purple", "出磅中": "green", "大门出": ""};
+                         "卸货": "purple", "装卸中": "purple", "出磅中": "green", "大门出": ""};
     function statusBadge(st, lastTime, lastStage, assumed, note, minutes) {
       if (!st) return "";
-      const label = assumed ? `${st}(推定)` : st;
+      const label = assumed ? `状态：${st}(推定)` : `状态：${st}`;
       const tip = [
         lastTime ? `最后事件 ${lastTime}${lastStage ? `（${lastStage}）` : ""}` : "",
         minutes != null ? `该状态已持续 ${minutes} 分钟` : "",
@@ -1243,7 +1243,9 @@
         const suspect = items.filter(x => x.suspect);
         const normal = items.filter(x => !x.suspect);
         const parkLabel = data.park || items[0]?.park || "";
-        mainHead(`订单 ${esc(oid)}`,
+        const orderSt = statusBadge(data.progress_status, data.last_event_time, data.last_stage,
+                                    data.progress_assumed, data.progress_note, data.progress_minutes);
+        mainHead(`订单 ${esc(oid)}${orderSt ? " " + orderSt : ""}`,
           `${items.length} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")} · 跨 ${new Set(items.map(i => i.date)).size} 个日期文件夹${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
         let html = normal.length ? normal.map(tlRow).join("") : '<div class="empty">没有抓拍</div>';
         if (suspect.length) html += suspectGroupHTML(suspect, data.plate, "suspect-order");

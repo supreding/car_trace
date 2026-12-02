@@ -611,11 +611,12 @@ PROGRESS_GATE_IN = "大门进"
 PROGRESS_WAIT_WEIGH = "等待入磅"
 PROGRESS_WEIGHING = "入磅中"
 PROGRESS_UNLOADING = "卸货"
+PROGRESS_LOADING = "装卸中"
 PROGRESS_WEIGHOUT = "出磅中"
 PROGRESS_GATE_OUT = "大门出"
 
 PROGRESS_STATUSES = (PROGRESS_GATE_IN, PROGRESS_WAIT_WEIGH, PROGRESS_WEIGHING,
-                     PROGRESS_UNLOADING, PROGRESS_WEIGHOUT, PROGRESS_GATE_OUT)
+                     PROGRESS_UNLOADING, PROGRESS_LOADING, PROGRESS_WEIGHOUT, PROGRESS_GATE_OUT)
 
 
 def _env_minutes(name: str, default: float) -> float:
@@ -677,7 +678,7 @@ def _progress_state_at(weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, now, 
             and (not out_t or gate_out_t > out_t)
             and (not unload_t or gate_out_t > unload_t)):
         return PROGRESS_GATE_OUT, False, "", None
-    # 仓库抓拍（CK* / 卸货区）：晚于入磅且尚未出磅 -> 实锤卸货中（不受 weigh_min 限制）
+    # 仓库抓拍（CK* / 卸货区）：晚于入磅且尚未出磅 -> 实锤「卸货」（不受 weigh_min 限制）
     if unload_t and (not out_t or unload_t > out_t):
         if silence and silence > silence_tail:
             return PROGRESS_GATE_OUT, True, "疑似漏拍出磅，按园区静默阈值推定已离场", None
@@ -809,7 +810,7 @@ def compute_capture_statuses(captures, th=None):
     出磅后的抓拍标"大门出"；入磅前的抓拍/质检只记位置不刷新进园锚点。
     """
     th = th or DEFAULT_PROGRESS_TH
-    states = [""] * len(captures)
+    states = [{} for _ in captures]
     order = sorted(
         range(len(captures)),
         key=lambda i: ((captures[i].get("capture_time") or ""),
@@ -817,17 +818,22 @@ def compute_capture_statuses(captures, th=None):
     weigh_t = out_t = snap_t = gate_out_t = unload_t = gate_t = last_t = None
     for i in order:
         capture = captures[i]
+        stage = capture.get("stage") or ""
+        osd_cam = capture.get("osd_camera") or ""
+        cam_key = capture.get("camera_key") or ""
+        # 人工方向修正优先于 OSD 设备名（CK* / 仓库抓拍映射为 unload）
+        direction = (capture.get("_dir_override")
+                     or _event_direction(osd_cam)
+                     or _event_direction(cam_key))
+        oid = capture.get("order_id") or ""
+        is_loose = (not oid or oid == "未关联图片")
         try:
             t = datetime.strptime(capture.get("capture_time") or "", "%Y-%m-%d %H:%M:%S")
         except ValueError:
+            if direction == "unload" and is_loose:
+                states[i] = {"progress_status": PROGRESS_LOADING,
+                             "progress_assumed": False, "progress_note": ""}
             continue
-        stage = capture.get("stage") or ""
-        osd_cam = capture.get("osd_camera") or ""
-        # 人工方向修正优先于 OSD 设备名（仓库抓拍映射为 unload）
-        direction = (capture.get("_dir_override")
-                     or ("unload" if "仓库" in osd_cam
-                         else ("in" if "进" in osd_cam
-                               else ("out" if "出" in osd_cam else ""))))
         is_valid_event = (
             (capture.get("capture_status") or "") != "no_vehicle"
             or (stage == "抓拍" and bool(capture.get("osd_plate")) and bool(osd_cam))
@@ -839,7 +845,7 @@ def compute_capture_statuses(captures, th=None):
                 out_t = t
             elif stage == "抓拍":
                 if direction == "unload":
-                    unload_t = t     # 仓库抓拍：卸货实锤事件
+                    unload_t = t     # 仓库抓拍（CK）：订单内实锤卸货事件
                 else:
                     if direction != "in":
                         snap_t = t
@@ -848,6 +854,11 @@ def compute_capture_statuses(captures, th=None):
             last_t = t
             if gate_t is None:
                 gate_t = t           # 首个有效事件 = 进园锚点
+        # 仅未归入真实订单的 CK（仓库）图片直接标为「装卸中」；已在真实订单内的仍按订单状态机推导
+        if direction == "unload" and is_loose:
+            states[i] = {"progress_status": PROGRESS_LOADING,
+                         "progress_assumed": False, "progress_note": ""}
+            continue
         status, assumed, note, anchor = _progress_state_at(
             weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, t, th, unload_t=unload_t)
         info = {"progress_status": status, "progress_assumed": assumed, "progress_note": note}
@@ -861,16 +872,29 @@ def attach_capture_statuses(items, th_getter=None):
     """按 (park, order_id) 分组为每组抓拍附上逐张进度状态字段（就地修改）。
 
     th_getter(park) 返回该园区阈值字典；缺省用默认阈值。
+    未关联图片（无订单号或 order_id='未关联图片'）不混入同一伪订单时间线，
+    单张独立判定（如 CK 仓库抓拍直接落「装卸中」）。
     """
     groups = {}
+    loose_items = []
     for item in items:
-        key = (item.get("park") or "", item.get("order_id") or "")
-        if key[1]:
-            groups.setdefault(key, []).append(item)
+        oid = item.get("order_id") or ""
+        if oid and oid != "未关联图片":
+            groups.setdefault((item.get("park") or "", oid), []).append(item)
+        else:
+            loose_items.append(item)
     for (park, _order_id), group in groups.items():
         th = th_getter(park) if th_getter else None
         for item, info in zip(group, compute_capture_statuses(group, th)):
-            item.update(info)
+            if info:
+                item.update(info)
+    for item in loose_items:
+        direction = (item.get("_dir_override")
+                     or _event_direction(item.get("osd_camera") or "")
+                     or _event_direction(item.get("camera_key") or ""))
+        if direction == "unload":
+            item.update({"progress_status": PROGRESS_LOADING,
+                         "progress_assumed": False, "progress_note": ""})
     return items
 
 
@@ -915,13 +939,7 @@ def fetch_progress_events(db, order_ids):
                 loc, d = reg
                 direction = d if d else ("unload" if loc == "卸货区" else "")
         if not direction:
-            cam = row["osd_camera"]
-            if "仓库" in cam:
-                direction = "unload"
-            elif "出" in cam:
-                direction = "out"
-            elif "进" in cam:
-                direction = "in"
+            direction = _event_direction(row["osd_camera"]) or _event_direction(row["camera_key"])
         events.setdefault((row["park"], row["order_id"]), []).append(
             (row["capture_time"], row["stage"], direction or ""))
     anchor_rows = db.execute(
@@ -1104,10 +1122,12 @@ def order_detail(order_id: str):
                 item.setdefault("progress_source", "auto")
         events = [(it["capture_time"], it["stage"],
                    (corrections.get(it["id"]) or {}).get("direction")
-                   or _event_direction(it.get("osd_camera") or ""))
+                   or _event_direction(it.get("osd_camera") or "")
+                   or _event_direction(it.get("camera_key") or ""))
                   for it in items
                   if it.get("capture_time")
-                  and (it.get("capture_status") or "") != "no_vehicle"]
+                  and ((it.get("capture_status") or "") != "no_vehicle"
+                       or (it.get("stage") == "抓拍" and bool(it.get("osd_plate")) and bool(it.get("osd_camera"))))]
         # 订单时点锚点 = 合成事件（gate_out/gate_in/weigh_in），保存即生效
         for a in db.execute(
                 """SELECT kind, anchor_time FROM manual_order_anchors
@@ -2543,7 +2563,14 @@ def ensure_label_tables(db: sqlite3.Connection) -> None:
 
 
 def _event_direction(camera: str) -> str:
-    return "in" if "进" in camera else ("out" if "出" in camera else "")
+    cam = camera or ""
+    if "仓库" in cam or re.search(r"(?:^|[^A-Za-z])CK[0O0-9Q]{1,3}(?:$|[^A-Za-z0-9])", cam, re.IGNORECASE):
+        return "unload"
+    if "进" in cam:
+        return "in"
+    if "出" in cam:
+        return "out"
+    return ""
 
 
 def fetch_status_overrides(db: sqlite3.Connection, capture_ids) -> dict[int, str]:
@@ -2584,9 +2611,9 @@ def _capture_label_state(db: sqlite3.Connection, capture_id: int) -> dict | None
     if not row:
         return None
     item = dict(row)
-    item["osd_direction"] = _event_direction(item.get("osd_camera") or "")
+    item["osd_direction"] = _event_direction(item.get("osd_camera") or "") or _event_direction(item.get("camera_key") or "")
     item["progress_minutes"] = None
-    info = compute_capture_statuses([item], None)[0] if item.get("capture_time") else {"progress_status": ""}
+    info = compute_capture_statuses([item], None)[0] or {"progress_status": ""}
     item["progress_status"] = info.get("progress_status", "")
     item["progress_assumed"] = bool(info.get("progress_assumed"))
     vid = item.get("vehicle_id")
@@ -3531,10 +3558,12 @@ def open_order_detail(order_id: str):
                 item.setdefault("progress_source", "auto")
         events = [(it["capture_time"], it["stage"],
                    (corrections.get(it["id"]) or {}).get("direction")
-                   or _event_direction(it.get("osd_camera") or ""))
+                   or _event_direction(it.get("osd_camera") or "")
+                   or _event_direction(it.get("camera_key") or ""))
                   for it in items
                   if it.get("capture_time")
-                  and (it.get("capture_status") or "") != "no_vehicle"]
+                  and ((it.get("capture_status") or "") != "no_vehicle"
+                       or (it.get("stage") == "抓拍" and bool(it.get("osd_plate")) and bool(it.get("osd_camera"))))]
         for a in db.execute(
                 """SELECT kind, anchor_time FROM manual_order_anchors
                    WHERE coalesce(park,'')=? AND order_id=?
