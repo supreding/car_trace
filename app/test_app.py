@@ -971,6 +971,45 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertIn("状态：${st}", html)
         self.assertIn('"装卸中": "purple"', html)
 
+    def test_explicit_gate_in_out_direction_status(self):
+        """底部 OSD 明确标注「大门进/大门出」的抓拍：无论在订单内或未关联图片中，
+        单张状态必须直接按本张方向判为大门进/大门出，不被前序大门出或超时覆盖。"""
+        # 1) 订单内：先有早期大门出、再过 20 分钟的大门进、同秒出磅与大门出
+        caps = [
+            {"id": 201, "order_id": "ORD2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-06 14:22:30", "osd_camera": "大门抓拍出", "capture_status": "vehicle"},
+            {"id": 202, "order_id": "ORD2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-06 14:49:27", "osd_camera": "大门抓拍进", "capture_status": "vehicle"},
+            {"id": 203, "order_id": "ORD2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-06 14:49:34", "osd_camera": "大门抓拍进(背向)", "capture_status": "vehicle"},
+            {"id": 204, "order_id": "ORD2", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-11-06 15:00:00", "osd_camera": "", "capture_status": "vehicle"},
+            {"id": 205, "order_id": "ORD2", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-11-06 15:30:00", "osd_camera": "", "capture_status": "vehicle"},
+            {"id": 206, "order_id": "ORD2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-06 15:30:00", "osd_camera": "大门抓拍出", "capture_status": "vehicle"},
+        ]
+        server.attach_capture_statuses(caps)
+        self.assertEqual(
+            [c["progress_status"] for c in caps],
+            ["大门出", "大门进", "大门进", "入磅中", "出磅中", "大门出"],
+        )
+        # 2) 未关联图片：大门抓拍进/出同样直接落「大门进/大门出」
+        loose = [
+            {"id": 301, "order_id": "未关联图片", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-10 09:00:00", "osd_camera": "大门抓拍进", "capture_status": "vehicle"},
+            {"id": 302, "order_id": "未关联图片", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-11-10 09:05:00", "osd_camera": "大门抓拍出(背向)", "capture_status": "vehicle"},
+        ]
+        server.attach_capture_statuses(loose)
+        self.assertEqual([c["progress_status"] for c in loose], ["大门进", "大门出"])
+        # 3) 整单进度：后续大门进应解除早期大门出的离场锁死
+        info = server.compute_progress_status(
+            [("2026-11-06 14:22:30", "抓拍", "out"), ("2026-11-06 14:49:27", "抓拍", "in")],
+            now=datetime(2026, 11, 6, 14, 52, 0),
+        )
+        self.assertNotEqual(info["progress_status"], "大门出")
+
 
 if __name__ == "__main__":
     unittest.main()

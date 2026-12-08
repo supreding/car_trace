@@ -661,22 +661,25 @@ PROGRESS_EVENT_WHERE = (
 )
 
 
-def _progress_state_at(weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, now, th, unload_t=None):
+def _progress_state_at(weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, now, th,
+                       unload_t=None, gate_in_t=None):
     """按已发生的累计事件时间，判定时刻 now 车辆所处的进度状态。
 
     weigh_t/out_t/snap_t 是至今最新的入磅/出磅/抓拍时间，gate_out_t 是最新
-    "出方向"大门照片时间（OSD 设备名/背向翻转判定，如"大门抓拍出"），unload_t
-    是最新仓库抓拍时间（CK*/卸货区机位），gate_t 是首个有效事件（进园锚点），
-    last_t 是最新事件时间（静默计算基准）；全部应 <= now。
+    "出方向"大门照片时间（OSD 设备名/背向翻转判定，如"大门抓拍出"），gate_in_t
+    是最新"进方向"大门照片时间，unload_t 是最新仓库抓拍时间（CK*/卸货区机位），
+    gate_t 是首个有效事件（进园锚点），last_t 是最新事件时间（静默计算基准）；
+    全部应 <= now。
     返回 (状态, 是否推定, 推定说明, 状态锚点时间或None)。
     """
     silence = (now - last_t) if last_t else None
     silence_tail = timedelta(minutes=th["silence_tail_min"])
-    # 出方向大门照片晚于全部过磅与仓库事件：离场被照片直接确认（非推定），
-    # 出磅照片漏拍也能凭它收尾
+    # 出方向大门照片晚于全部过磅、仓库与进门事件：离场被照片直接确认（非推定），
+    # 出磅照片漏拍也能凭它收尾；若其后有更新的「大门进」则不锁死在离场状态
     if (gate_out_t and (not weigh_t or gate_out_t > weigh_t)
             and (not out_t or gate_out_t > out_t)
-            and (not unload_t or gate_out_t > unload_t)):
+            and (not unload_t or gate_out_t > unload_t)
+            and (not gate_in_t or gate_out_t > gate_in_t)):
         return PROGRESS_GATE_OUT, False, "", None
     # 仓库抓拍（CK* / 卸货区）：晚于入磅且尚未出磅 -> 实锤「卸货」（不受 weigh_min 限制）
     if unload_t and (not out_t or unload_t > out_t):
@@ -788,6 +791,7 @@ def compute_progress_status(events, now=None, th=None):
     weigh_t = max((t for t, s, d in parsed if s == "入磅"), default=None)
     out_t = max((t for t, s, d in parsed if s == "出磅"), default=None)
     snap_t = max((t for t, s, d in parsed if s == "抓拍" and d not in ("in", "unload")), default=None)
+    gate_in_t = max((t for t, s, d in parsed if s == "抓拍" and d == "in"), default=None)
     gate_out_t = max((t for t, s, d in parsed if s == "抓拍" and d == "out"), default=None)
     unload_t = max((t for t, s, d in parsed if s == "抓拍" and d == "unload"), default=None)
     gate_t = min(parsed)[0]
@@ -795,7 +799,8 @@ def compute_progress_status(events, now=None, th=None):
     if out_t and snap_t and snap_t > out_t:
         last_time, last_stage = snap_t, "抓拍"
     status, assumed, note, anchor = _progress_state_at(
-        weigh_t, out_t, snap_t, gate_out_t, gate_t, last_time, now, th, unload_t=unload_t)
+        weigh_t, out_t, snap_t, gate_out_t, gate_t, last_time, now, th,
+        unload_t=unload_t, gate_in_t=gate_in_t)
     minutes = int((now - anchor).total_seconds() // 60) if anchor else None
     return {"progress_status": status, "progress_assumed": assumed, "progress_note": note,
             "progress_minutes": minutes, "last_stage": last_stage,
@@ -815,7 +820,7 @@ def compute_capture_statuses(captures, th=None):
         range(len(captures)),
         key=lambda i: ((captures[i].get("capture_time") or ""),
                        captures[i].get("id") or 0))
-    weigh_t = out_t = snap_t = gate_out_t = unload_t = gate_t = last_t = None
+    weigh_t = out_t = snap_t = gate_in_t = gate_out_t = unload_t = gate_t = last_t = None
     for i in order:
         capture = captures[i]
         stage = capture.get("stage") or ""
@@ -830,9 +835,16 @@ def compute_capture_statuses(captures, th=None):
         try:
             t = datetime.strptime(capture.get("capture_time") or "", "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            if direction == "unload" and is_loose:
-                states[i] = {"progress_status": PROGRESS_LOADING,
-                             "progress_assumed": False, "progress_note": ""}
+            if stage == "抓拍":
+                if direction == "in":
+                    states[i] = {"progress_status": PROGRESS_GATE_IN,
+                                 "progress_assumed": False, "progress_note": ""}
+                elif direction == "out":
+                    states[i] = {"progress_status": PROGRESS_GATE_OUT,
+                                 "progress_assumed": False, "progress_note": ""}
+                elif direction == "unload" and is_loose:
+                    states[i] = {"progress_status": PROGRESS_LOADING,
+                                 "progress_assumed": False, "progress_note": ""}
             continue
         is_valid_event = (
             (capture.get("capture_status") or "") != "no_vehicle"
@@ -847,20 +859,32 @@ def compute_capture_statuses(captures, th=None):
                 if direction == "unload":
                     unload_t = t     # 仓库抓拍（CK）：订单内实锤卸货事件
                 else:
-                    if direction != "in":
+                    if direction == "in":
+                        gate_in_t = t
+                    else:
                         snap_t = t
                     if direction == "out":
                         gate_out_t = t   # 出方向大门照片：离场实锤事件
             last_t = t
             if gate_t is None:
                 gate_t = t           # 首个有效事件 = 进园锚点
+        # 明确带有底部 OSD/人工大门方向的抓拍，单张状态直接以本张方向为准（大门进 / 大门出），
+        # 不被订单中更早的「大门出」/「出磅」或超时阈值覆盖。
+        if stage == "抓拍" and direction in ("in", "out"):
+            states[i] = {
+                "progress_status": PROGRESS_GATE_IN if direction == "in" else PROGRESS_GATE_OUT,
+                "progress_assumed": False,
+                "progress_note": "",
+            }
+            continue
         # 仅未归入真实订单的 CK（仓库）图片直接标为「装卸中」；已在真实订单内的仍按订单状态机推导
         if direction == "unload" and is_loose:
             states[i] = {"progress_status": PROGRESS_LOADING,
                          "progress_assumed": False, "progress_note": ""}
             continue
         status, assumed, note, anchor = _progress_state_at(
-            weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, t, th, unload_t=unload_t)
+            weigh_t, out_t, snap_t, gate_out_t, gate_t, last_t, t, th,
+            unload_t=unload_t, gate_in_t=gate_in_t)
         info = {"progress_status": status, "progress_assumed": assumed, "progress_note": note}
         if anchor:
             info["progress_minutes"] = int((t - anchor).total_seconds() // 60)
@@ -873,7 +897,7 @@ def attach_capture_statuses(items, th_getter=None):
 
     th_getter(park) 返回该园区阈值字典；缺省用默认阈值。
     未关联图片（无订单号或 order_id='未关联图片'）不混入同一伪订单时间线，
-    单张独立判定（如 CK 仓库抓拍直接落「装卸中」）。
+    单张独立按底部 OSD/人工方向判定（大门进 / 大门出 / 装卸中）。
     """
     groups = {}
     loose_items = []
@@ -892,7 +916,13 @@ def attach_capture_statuses(items, th_getter=None):
         direction = (item.get("_dir_override")
                      or _event_direction(item.get("osd_camera") or "")
                      or _event_direction(item.get("camera_key") or ""))
-        if direction == "unload":
+        if direction == "in":
+            item.update({"progress_status": PROGRESS_GATE_IN,
+                         "progress_assumed": False, "progress_note": ""})
+        elif direction == "out":
+            item.update({"progress_status": PROGRESS_GATE_OUT,
+                         "progress_assumed": False, "progress_note": ""})
+        elif direction == "unload":
             item.update({"progress_status": PROGRESS_LOADING,
                          "progress_assumed": False, "progress_note": ""})
     return items

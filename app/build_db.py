@@ -776,8 +776,9 @@ def _ocr_osd_footer(bgr: np.ndarray) -> tuple[str, list[float]]:
         for pat in (r"车牌号码[:：]?([^\s:：]{6,12})", r"车牌号[:：]?([^\s:：]{6,12})")
         if (m := re.search(pat, joined))
     )
-    if not has_plate and "无车牌" not in joined and fw >= 600:
-        sub_joined, sub_confs = _run_strip(footer[:, int(fw * 0.18):], 1.0)
+    has_camera = bool(_parse_osd_camera_and_type(joined)[0])
+    if (not has_camera or (not has_plate and "无车牌" not in joined)) and fw >= 600:
+        sub_joined, sub_confs = _run_strip(footer[:, int(fw * 0.08):], 1.0)
         if sub_joined:
             joined = sub_joined + joined
             confs = sub_confs + confs
@@ -904,19 +905,19 @@ def _parse_osd_camera_and_type(bottom_joined: str) -> tuple[str, str]:
     if (is_yellow_plate or is_truck_brand) and vehicle_type in ("", "SUV", "轿车"):
         vehicle_type = "货车"
 
-    # 2) 机位与方向：设备编号（DMR/DMC/CK）优先，其次中文监控点名（兼容抑拍/批拍），最后 Camera xx
+    # 2) 机位与方向：设备编号（DMR/DMC/CK）优先，其次中文监控点名（兼容抑拍/批拍/缺字），最后 Camera xx
     raw_role = ""
-    if re.search(r"设备编号[:：]?DMR[0O0-9Q]*", text, re.IGNORECASE) or re.search(r"DMR[0O0-9Q]{1,3}", text, re.IGNORECASE):
+    if re.search(r"设备编号[:：]?DMR[0O0-9QIl]*", text, re.IGNORECASE) or re.search(r"DMR[0O0-9QIl]{1,3}", text, re.IGNORECASE):
         raw_role = "gate_in"
-    elif re.search(r"设备编号[:：]?DMC[0O0-9Q]*", text, re.IGNORECASE) or re.search(r"DMC[0O0-9Q]{1,3}", text, re.IGNORECASE):
+    elif re.search(r"设备编号[:：]?DMC[0O0-9QIl]*", text, re.IGNORECASE) or re.search(r"DMC[0O0-9QIl]{1,3}", text, re.IGNORECASE):
         raw_role = "gate_out"
-    elif (re.search(r"设备编号[:：]?CK[0O0-9Q]*", text, re.IGNORECASE)
-          or re.search(r"CK[0O0-9Q]{1,3}", text, re.IGNORECASE)
+    elif (re.search(r"设备编号[:：]?CK[0O0-9QIl]*", text, re.IGNORECASE)
+          or re.search(r"CK[0O0-9QIl]{1,3}", text, re.IGNORECASE)
           or "仓库" in text):
         raw_role = "warehouse"
-    elif re.search(r"大门.{0,4}进", text):
+    elif re.search(r"大门.{0,4}进|进大门|大门入口|(?:抓|抑|批)拍进", text):
         raw_role = "gate_in"
-    elif re.search(r"大门.{0,4}出", text):
+    elif re.search(r"大门.{0,4}出|出大门|大门出口|(?:抓|抑|批)拍出", text):
         raw_role = "gate_out"
 
     if raw_role == "gate_in":
@@ -1100,18 +1101,19 @@ def _refresh_footer_worker(payload: dict) -> dict:
                 break
         if plate:
             break
-    if not camera and not plate and not has_plate and "无车牌" not in bottom_joined and fw >= 600:
+    if (not camera or (not plate and not has_plate and "无车牌" not in bottom_joined)) and fw >= 600:
         sub_joined, _ = _ocr_osd_footer(rgb)
         if sub_joined:
             bottom_joined = sub_joined + bottom_joined
             camera2, vt2 = _parse_osd_camera_and_type(bottom_joined)
             camera = camera or camera2
             vehicle_type = vehicle_type or vt2
-            for pattern in (r"车牌号码[:：]?([^\s:：]{5,12})", r"车牌号[:：]?([^\s:：]{5,12})"):
-                if m := re.search(pattern, bottom_joined):
-                    plate = normalize_plate(m[1], allow_partial=True)
-                    if plate:
-                        break
+            if not plate:
+                for pattern in (r"车牌号码[:：]?([^\s:：]{5,12})", r"车牌号[:：]?([^\s:：]{5,12})"):
+                    if m := re.search(pattern, bottom_joined):
+                        plate = normalize_plate(m[1], allow_partial=True)
+                        if plate:
+                            break
     color = ""
     color_match = re.search(r"车身颜色[:：]?(.{0,12})", bottom_joined)
     if color_match:
@@ -1128,11 +1130,13 @@ def _refresh_footer_worker(payload: dict) -> dict:
 
 
 def refresh_osd_footers(conn: sqlite3.Connection, park_filter: str = "", limit: int = 0,
-                        relevant_only: bool = False) -> dict[str, int]:
+                        relevant_only: bool = False,
+                        missing_camera_only: bool = False) -> dict[str, int]:
     """批量重刷 stage='抓拍' 的底部黑底 OSD 信息（设备编号 + 正/背向方向 + 仓库 + 货车类型）。
 
     relevant_only=True 时只刷新订单内抓拍 + 车牌与任意订单相近/无车牌/无设备名的未关联抓拍，
     跳过上千张无关社会过路车，速度提升数倍。
+    missing_camera_only=True 时只补扫 osd_camera 为空的抓拍（用于快速补齐漏读机位）。
     """
     from concurrent.futures import ProcessPoolExecutor
 
@@ -1161,6 +1165,8 @@ def refresh_osd_footers(conn: sqlite3.Connection, park_filter: str = "", limit: 
 
     where = "stage='抓拍' AND coalesce(park,'') NOT LIKE ?"
     params: list = [QUARANTINE_PARK_LIKE]
+    if missing_camera_only:
+        where += " AND coalesce(osd_camera,'')=''"
     if park_filter:
         where += " AND coalesce(park,'')=?"
         params.append(park_filter)
@@ -4247,6 +4253,8 @@ def main() -> None:
                         help="按新规则（设备编号 DMR/DMC/CK + 背向翻转 + 黄牌货车）快速重刷抓拍底部 OSD")
     parser.add_argument("--relevant-only", action="store_true",
                         help="配合 --refresh-osd-footer 只刷新订单内及与订单相关的未关联抓拍（跳过社会过路车）")
+    parser.add_argument("--missing-camera-only", action="store_true",
+                        help="配合 --refresh-osd-footer 仅补扫 osd_camera 为空的抓拍（快速补齐漏读的大门进/出/仓库机位）")
     parser.add_argument("--replay-manual", action="store_true",
                         help="全库重建后从人工表恢复写回字段（环节/方向/颜色/车型/"
                              "车牌/时间/误检标记），幂等可重复执行")
@@ -4296,7 +4304,8 @@ def main() -> None:
         return
     if args.refresh_osd_footer:
         res = refresh_osd_footers(conn, park_filter=args.park, limit=args.limit,
-                                  relevant_only=args.relevant_only)
+                                  relevant_only=args.relevant_only,
+                                  missing_camera_only=args.missing_camera_only)
         print(f"抓拍黑底 OSD 刷新完成：{res}")
         return
     if args.export_training:
