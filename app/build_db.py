@@ -1429,23 +1429,33 @@ def process_missing(conn: sqlite3.Connection, limit: int = 0, force: bool = Fals
             + (" LIMIT ?" if limit else ""),
             () if not limit else (limit,),
         ).fetchall()
-    payloads = [{"id": int(row[0]), "filepath": str(resolve_stored_path(row[1])),
-                 "stage": row[2]} for row in rows]
-    # 历史归档/清理后磁盘上已不存在的照片：主进程先剔除并标记
-    # ocr_status='missing'，避免单条 FileNotFoundError 从进程池抛出、
-    # 中断整批 OCR。文件若日后恢复，retry-osd 按 osd_plate 为空的过滤
-    # 条件仍会重新处理。
-    missing_rows = [p for p in payloads if not os.path.isfile(p["filepath"])]
-    if missing_rows:
-        payloads = [p for p in payloads if os.path.isfile(p["filepath"])]
-        conn.executemany(
-            "UPDATE captures SET ocr_status='missing', "
-            "status_reason='照片文件已不在磁盘（归档或清理）' WHERE id=?",
-            [(p["id"],) for p in missing_rows],
-        )
-        print(f"跳过磁盘缺失照片 {len(missing_rows)} 张（已标记 ocr_status='missing'）")
+    raw_payloads = [{"id": int(row[0]), "filepath": str(resolve_stored_path(row[1])),
+                     "stage": row[2]} for row in rows]
+    # 历史归档/清理后磁盘上已不存在的照片：主进程单次遍历拆分并跳过，避免单条
+    # FileNotFoundError 从进程池抛出中断整批 OCR。仅对原本尚未完成 OCR 的记录
+    # 标记 ocr_status='missing'，避免 --retry-osd 覆盖已有 ocr_status='ok' 的历史帧。
+    payloads: list[dict] = []
+    missing_ids: list[tuple[int]] = []
+    for p in raw_payloads:
+        if os.path.isfile(p["filepath"]):
+            payloads.append(p)
+        else:
+            missing_ids.append((p["id"],))
+    if missing_ids:
+        marked = conn.executemany(
+            """UPDATE captures
+               SET ocr_status='missing',
+                   status_reason=CASE WHEN coalesce(status_reason,'')=''
+                                      THEN '照片文件已不在磁盘（归档或清理）'
+                                      ELSE status_reason END
+               WHERE id=? AND coalesce(ocr_status,'')=''""",
+            missing_ids,
+        ).rowcount
+        print(f"跳过磁盘缺失照片 {len(missing_ids)} 张（新标记 ocr_status='missing' {marked} 张）")
     started = time.time()
     processed = failed = fallback = conflict = 0
+    if not payloads:
+        return 0
     with ProcessPoolExecutor(max_workers=min(6, (os.cpu_count() or 4)),
                              initializer=_ocr_worker_init) as pool:
         for osd in pool.map(ocr_capture, payloads, chunksize=4):

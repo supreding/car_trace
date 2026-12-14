@@ -134,12 +134,16 @@ if (-not $SkipSync) {
     $syncArgs = @((Join-Path $appDir "build_db.py"), "--db", $dbPath)
     if ($Park) { $syncArgs += @("--park", $Park) }
     if ($Limit -gt 0) { $syncArgs += @("--limit", $Limit) }
-    # stderr 落盘：保留 Python 崩溃 traceback 供排查。
+    # stderr 落盘：保留 Python 崩溃 traceback 供排查，超过 5 MB 自动轮转防定时任务无限增长。
     # 注意：PS5.1 在 EAP=Stop 下重定向 native stderr 会把第一行 stderr 变成终止性
     # 异常（如 paddle 导入时的 INFO 提示），必须临时切到 Continue。
+    $stderrLog = Join-Path $projectRoot "build_db_stderr.log"
+    if ((Test-Path -LiteralPath $stderrLog) -and ((Get-Item -LiteralPath $stderrLog).Length -gt 5MB)) {
+        Move-Item -LiteralPath $stderrLog -Destination "$stderrLog.old" -Force
+    }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $venvPython @syncArgs 2>> (Join-Path $projectRoot "build_db_stderr.log")
+    & $venvPython @syncArgs 2>> $stderrLog
     $syncExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($syncExit -ne 0) {

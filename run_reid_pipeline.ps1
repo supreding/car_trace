@@ -54,12 +54,16 @@ if ($Limit -gt 0) { $arguments += @("--limit", $Limit) }
 if ($Force) { $arguments += "--force" }
 if ($NoAttr) { $arguments += "--no-attr" }
 
-# stderr 落盘：保留 Python 崩溃 traceback 供排查。
+# stderr 落盘：保留 Python 崩溃 traceback 供排查，超过 5 MB 自动轮转防定时任务无限增长。
 # 注意：PS5.1 在 EAP=Stop 下重定向 native stderr 会把第一行 stderr（如 paddle 导入时
 # 的 ccache/INFO 提示）变成终止性异常，必须临时切到 Continue（与 Invoke-NativeQuiet 同理）。
+$stderrLog = Join-Path $projectRoot "reid_pipeline_stderr.log"
+if ((Test-Path -LiteralPath $stderrLog) -and ((Get-Item -LiteralPath $stderrLog).Length -gt 5MB)) {
+    Move-Item -LiteralPath $stderrLog -Destination "$stderrLog.old" -Force
+}
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& $python @arguments 2>> (Join-Path $projectRoot "reid_pipeline_stderr.log")
+& $python @arguments 2>> $stderrLog
 $pyExitCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($pyExitCode -ne 0) {

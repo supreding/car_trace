@@ -28,3 +28,4 @@ app/*.db.bak-*
 # 日志与系统垃圾文件
 bash.exe.stackdump
 *.log
+*.log.old

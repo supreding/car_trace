@@ -409,6 +409,31 @@ def test_choose_main_and_plate_promote_crop_sync() -> None:
     print("[PASS] 主车几何+车型选择优化 + 订单车牌自动切主车 + 裁剪图安全对调同步")
 
 
+def test_process_missing_skips_missing_files_without_clobbering_ok() -> None:
+    tmp = Path(tempfile.mkdtemp())
+    conn = _make_db(tmp)
+    # 两条磁盘上不存在的照片：一条未识别(ocr_status='')，一条已成功识别时间戳(ocr_status='ok')
+    c_new = _add_cap(conn, tmp, order_id="未关联图片", stage="抓拍",
+                     ts="", filename="gone_new.jpg")
+    c_ok = _add_cap(conn, tmp, order_id="未关联图片", stage="抓拍",
+                    ts="2026-11-10 09:00:00", filename="gone_ok.jpg")
+    conn.execute("UPDATE captures SET ocr_status='' WHERE id=?", (c_new,))
+    conn.execute("UPDATE captures SET ocr_status='ok', status_reason='' WHERE id=?", (c_ok,))
+    # 删除磁盘上的假文件模拟归档清理
+    for row in conn.execute("SELECT filepath FROM captures WHERE id IN (?, ?)", (c_new, c_ok)):
+        Path(row[0]).unlink(missing_ok=True)
+    conn.commit()
+
+    # 普通补扫：未识别缺失文件被标为 missing，空批直接返回 0（不启动进程池）
+    assert build_db.process_missing(conn) == 0
+    assert conn.execute("SELECT ocr_status FROM captures WHERE id=?", (c_new,)).fetchone()[0] == "missing"
+    # retry_osd 补扫：已正常识别时间戳(ok)的缺失文件不被覆写成 missing
+    assert build_db.process_missing(conn, retry_osd=True) == 0
+    assert conn.execute("SELECT ocr_status FROM captures WHERE id=?", (c_ok,)).fetchone()[0] == "ok"
+    conn.close()
+    print("[PASS] 磁盘缺失文件跳过不覆写已有 ocr_status='ok' 且空批提前返回")
+
+
 def main() -> None:
     test_plated_loose_not_sucked_into_no_plate_order()
     test_order_consensus_no_cross_fleet_bridge_and_restore()
@@ -418,6 +443,7 @@ def main() -> None:
     test_dual_source_lpr_osd_fusion()
     test_trim_osd_footer_in_lpr()
     test_choose_main_and_plate_promote_crop_sync()
+    test_process_missing_skips_missing_files_without_clobbering_ok()
     print("ALL ORDER PLATE GUARD TESTS PASSED")
 
 
