@@ -1431,6 +1431,19 @@ def process_missing(conn: sqlite3.Connection, limit: int = 0, force: bool = Fals
         ).fetchall()
     payloads = [{"id": int(row[0]), "filepath": str(resolve_stored_path(row[1])),
                  "stage": row[2]} for row in rows]
+    # 历史归档/清理后磁盘上已不存在的照片：主进程先剔除并标记
+    # ocr_status='missing'，避免单条 FileNotFoundError 从进程池抛出、
+    # 中断整批 OCR。文件若日后恢复，retry-osd 按 osd_plate 为空的过滤
+    # 条件仍会重新处理。
+    missing_rows = [p for p in payloads if not os.path.isfile(p["filepath"])]
+    if missing_rows:
+        payloads = [p for p in payloads if os.path.isfile(p["filepath"])]
+        conn.executemany(
+            "UPDATE captures SET ocr_status='missing', "
+            "status_reason='照片文件已不在磁盘（归档或清理）' WHERE id=?",
+            [(p["id"],) for p in missing_rows],
+        )
+        print(f"跳过磁盘缺失照片 {len(missing_rows)} 张（已标记 ocr_status='missing'）")
     started = time.time()
     processed = failed = fallback = conflict = 0
     with ProcessPoolExecutor(max_workers=min(6, (os.cpu_count() or 4)),

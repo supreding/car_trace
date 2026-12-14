@@ -54,7 +54,14 @@ if ($Limit -gt 0) { $arguments += @("--limit", $Limit) }
 if ($Force) { $arguments += "--force" }
 if ($NoAttr) { $arguments += "--no-attr" }
 
-& $python @arguments
-if ($LASTEXITCODE -ne 0) {
-    throw "PaddleDetection + FastReID 流水线执行失败（退出码 $LASTEXITCODE）"
+# stderr 落盘：保留 Python 崩溃 traceback 供排查。
+# 注意：PS5.1 在 EAP=Stop 下重定向 native stderr 会把第一行 stderr（如 paddle 导入时
+# 的 ccache/INFO 提示）变成终止性异常，必须临时切到 Continue（与 Invoke-NativeQuiet 同理）。
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $python @arguments 2>> (Join-Path $projectRoot "reid_pipeline_stderr.log")
+$pyExitCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($pyExitCode -ne 0) {
+    throw "PaddleDetection + FastReID 流水线执行失败（退出码 $pyExitCode），详见 reid_pipeline_stderr.log"
 }

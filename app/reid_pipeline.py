@@ -614,17 +614,17 @@ def attr_pass(
     db = sqlite3.connect(db_path, timeout=60)
     db.isolation_level = None
     db.row_factory = sqlite3.Row
-    where = ("vehicle_crop_path IS NOT NULL "
-             "AND coalesce(capture_status,'vehicle')!='no_vehicle' "
-             "AND coalesce(park,'') NOT LIKE :qpark")
+    where = ("c.vehicle_crop_path IS NOT NULL "
+             "AND coalesce(c.capture_status,'vehicle')!='no_vehicle' "
+             "AND coalesce(c.park,'') NOT LIKE :qpark")
     if not force:
-        where += " AND attr_model_version IS NULL"
+        where += " AND c.attr_model_version IS NULL"
     sql = (f"SELECT c.id, c.vehicle_crop_path, "
            f"coalesce(ca.corrected_color,'') AS man_color, "
            f"coalesce(ca.corrected_type,'') AS man_type "
            f"FROM captures c "
            f"LEFT JOIN capture_annotations ca ON ca.capture_id=c.id "
-           f"WHERE {where.replace('vehicle_crop_path', 'c.vehicle_crop_path').replace('capture_status', 'c.capture_status').replace('park', 'c.park').replace('attr_model_version', 'c.attr_model_version')} "
+           f"WHERE {where} "
            f"ORDER BY c.id")
     params: dict[str, Any] = {"qpark": build_db.QUARANTINE_PARK_LIKE}
     if limit:

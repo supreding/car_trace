@@ -134,9 +134,16 @@ if (-not $SkipSync) {
     $syncArgs = @((Join-Path $appDir "build_db.py"), "--db", $dbPath)
     if ($Park) { $syncArgs += @("--park", $Park) }
     if ($Limit -gt 0) { $syncArgs += @("--limit", $Limit) }
-    & $venvPython @syncArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "照片同步/OCR 失败（退出码 $LASTEXITCODE）"
+    # stderr 落盘：保留 Python 崩溃 traceback 供排查。
+    # 注意：PS5.1 在 EAP=Stop 下重定向 native stderr 会把第一行 stderr 变成终止性
+    # 异常（如 paddle 导入时的 INFO 提示），必须临时切到 Continue。
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $venvPython @syncArgs 2>> (Join-Path $projectRoot "build_db_stderr.log")
+    $syncExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($syncExit -ne 0) {
+        throw "照片同步/OCR 失败（退出码 $syncExit），详见 build_db_stderr.log"
     }
 }
 
