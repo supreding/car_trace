@@ -610,13 +610,25 @@ def order_summary(db: sqlite3.Connection, order_id: str, park: str) -> dict:
 PROGRESS_GATE_IN = "大门进"
 PROGRESS_WAIT_WEIGH = "等待入磅"
 PROGRESS_WEIGHING = "入磅中"
-PROGRESS_UNLOADING = "卸货"
 PROGRESS_LOADING = "装卸中"
+PROGRESS_UNLOADING = PROGRESS_LOADING  # 装货/卸货统一口径为「装卸中」（保留别名兼容旧引用）
 PROGRESS_WEIGHOUT = "出磅中"
 PROGRESS_GATE_OUT = "大门出"
 
 PROGRESS_STATUSES = (PROGRESS_GATE_IN, PROGRESS_WAIT_WEIGH, PROGRESS_WEIGHING,
-                     PROGRESS_UNLOADING, PROGRESS_LOADING, PROGRESS_WEIGHOUT, PROGRESS_GATE_OUT)
+                     PROGRESS_LOADING, PROGRESS_WEIGHOUT, PROGRESS_GATE_OUT)
+
+_LEGACY_PROGRESS_STATUS_MAP = {
+    "卸货": PROGRESS_LOADING,
+    "卸货中": PROGRESS_LOADING,
+    "装货": PROGRESS_LOADING,
+    "装货中": PROGRESS_LOADING,
+}
+
+
+def _normalize_progress_status(status: str) -> str:
+    s = (status or "").strip()
+    return _LEGACY_PROGRESS_STATUS_MAP.get(s, s)
 
 
 def _env_minutes(name: str, default: float) -> float:
@@ -652,10 +664,12 @@ DEFAULT_PROGRESS_TH = {
     "silence_tail_min": PROGRESS_SILENCE_TAIL_ENV or PROGRESS_SILENCE_TAIL_FALLBACK,
 }
 
-# 事件流取数条件：有 OCR 时间且归属真实订单；检出车辆，或虽检测漏检但黑底 OSD 已实锤车牌+机位的抓拍
+# 事件流取数条件：有 OCR 时间且归属真实订单；检出车辆，或权威地磅/质检环节（入磅/出磅/质检
+# 即使俯拍或室内质检室未检出车框仍属权威事件），或虽检测漏检但黑底 OSD 已实锤车牌+机位的抓拍
 PROGRESS_EVENT_WHERE = (
     "capture_time!='' "
     "AND (coalesce(capture_status,'vehicle')!='no_vehicle' "
+    "     OR stage IN ('入磅', '出磅', '质检') "
     "     OR (stage='抓拍' AND coalesce(osd_plate,'')!='' AND coalesce(osd_camera,'')!='')) "
     "AND order_id!='' AND order_id!='未关联图片'"
 )
@@ -835,7 +849,16 @@ def compute_capture_statuses(captures, th=None):
         try:
             t = datetime.strptime(capture.get("capture_time") or "", "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            if stage == "抓拍":
+            if stage == "入磅":
+                states[i] = {"progress_status": PROGRESS_WEIGHING,
+                             "progress_assumed": False, "progress_note": ""}
+            elif stage == "出磅":
+                states[i] = {"progress_status": PROGRESS_WEIGHOUT,
+                             "progress_assumed": False, "progress_note": ""}
+            elif stage == "质检":
+                states[i] = {"progress_status": PROGRESS_WAIT_WEIGH,
+                             "progress_assumed": False, "progress_note": ""}
+            elif stage == "抓拍":
                 if direction == "in":
                     states[i] = {"progress_status": PROGRESS_GATE_IN,
                                  "progress_assumed": False, "progress_note": ""}
@@ -848,6 +871,8 @@ def compute_capture_statuses(captures, th=None):
             continue
         is_valid_event = (
             (capture.get("capture_status") or "") != "no_vehicle"
+            or stage in ("入磅", "出磅", "质检")
+            or bool(capture.get("_dir_override"))
             or (stage == "抓拍" and bool(capture.get("osd_plate")) and bool(osd_cam))
         )
         if is_valid_event:
@@ -868,8 +893,43 @@ def compute_capture_statuses(captures, th=None):
             last_t = t
             if gate_t is None:
                 gate_t = t           # 首个有效事件 = 进园锚点
-        # 明确带有底部 OSD/人工大门方向的抓拍，单张状态直接以本张方向为准（大门进 / 大门出），
-        # 不被订单中更早的「大门出」/「出磅」或超时阈值覆盖。
+        # 权威环节照片（入磅/出磅/质检）与明确带有底部 OSD/人工大门方向的抓拍，
+        # 单张状态直接以本张权威语义为准，不因俯拍漏检(no_vehicle)或前序「大门出」错标成离场：
+        # - 入磅 -> 入磅中；出磅 -> 出磅中；
+        # - 质检（室内化验室/扦样点，天然无车）-> 园内环节（入磅前=等待入磅，入磅后=卸货/入磅中，
+        #   出磅后=出磅中），绝不标成「大门出」或留空；
+        # - 抓拍带明确大门方向 -> 大门进 / 大门出。
+        if stage == "入磅":
+            states[i] = {
+                "progress_status": PROGRESS_WEIGHING,
+                "progress_assumed": False,
+                "progress_note": "",
+                "progress_minutes": 0,
+            }
+            continue
+        if stage == "出磅":
+            states[i] = {
+                "progress_status": PROGRESS_WEIGHOUT,
+                "progress_assumed": False,
+                "progress_note": "",
+                "progress_minutes": 0,
+            }
+            continue
+        if stage == "质检":
+            if out_t and (not weigh_t or out_t >= weigh_t):
+                qc_status, qc_anchor = PROGRESS_WEIGHOUT, out_t
+            elif weigh_t:
+                if t - weigh_t <= timedelta(minutes=th["weigh_min"]):
+                    qc_status, qc_anchor = PROGRESS_WEIGHING, weigh_t
+                else:
+                    qc_status, qc_anchor = PROGRESS_UNLOADING, weigh_t
+            else:
+                qc_status, qc_anchor = PROGRESS_WAIT_WEIGH, gate_t or t
+            info = {"progress_status": qc_status, "progress_assumed": False, "progress_note": ""}
+            if qc_anchor:
+                info["progress_minutes"] = max(0, int((t - qc_anchor).total_seconds() // 60))
+            states[i] = info
+            continue
         if stage == "抓拍" and direction in ("in", "out"):
             states[i] = {
                 "progress_status": PROGRESS_GATE_IN if direction == "in" else PROGRESS_GATE_OUT,
@@ -913,6 +973,19 @@ def attach_capture_statuses(items, th_getter=None):
             if info:
                 item.update(info)
     for item in loose_items:
+        stage = item.get("stage") or ""
+        if stage == "入磅":
+            item.update({"progress_status": PROGRESS_WEIGHING,
+                         "progress_assumed": False, "progress_note": ""})
+            continue
+        if stage == "出磅":
+            item.update({"progress_status": PROGRESS_WEIGHOUT,
+                         "progress_assumed": False, "progress_note": ""})
+            continue
+        if stage == "质检":
+            item.update({"progress_status": PROGRESS_WAIT_WEIGH,
+                         "progress_assumed": False, "progress_note": ""})
+            continue
         direction = (item.get("_dir_override")
                      or _event_direction(item.get("osd_camera") or "")
                      or _event_direction(item.get("camera_key") or ""))
@@ -958,7 +1031,13 @@ def fetch_progress_events(db, order_ids):
                    coalesce(c.camera_key,'') AS camera_key
             FROM captures c
             LEFT JOIN capture_annotations ca ON ca.capture_id=c.id
-            WHERE {PROGRESS_EVENT_WHERE} AND c.order_id IN ({placeholders})""",
+            WHERE c.capture_time!=''
+              AND c.order_id!='' AND c.order_id!='未关联图片'
+              AND c.order_id IN ({placeholders})
+              AND (coalesce(c.capture_status,'vehicle')!='no_vehicle'
+                   OR coalesce(nullif(ca.corrected_stage,''), c.stage) IN ('入磅', '出磅', '质检')
+                   OR coalesce(ca.corrected_direction,'')!=''
+                   OR (c.stage='抓拍' AND coalesce(c.osd_plate,'')!='' AND coalesce(c.osd_camera,'')!=''))""",
         ids,
     ).fetchall()
     for row in rows:
@@ -987,15 +1066,76 @@ def fetch_progress_events(db, order_ids):
     return events
 
 
+def _load_device_registry(db) -> dict[tuple[str, str], tuple[str, str]]:
+    """读入人工登记的设备机位字典 {(park, device): (location, direction)}。"""
+    dev_reg: dict[tuple[str, str], tuple[str, str]] = {}
+    try:
+        for dr in db.execute(
+            "SELECT coalesce(park,'') AS park, device, location, coalesce(direction,'') AS direction "
+            "FROM manual_device_registry"
+        ).fetchall():
+            dev_reg[(dr["park"], dr["device"])] = (dr["location"], dr["direction"])
+    except sqlite3.OperationalError:
+        pass
+    return dev_reg
+
+
+def _resolve_item_direction(item: dict, corr: dict, dev_reg: dict) -> str:
+    """按 人工方向 > 设备字典(manual_device_registry) > OSD/camera_key 正则 依次解析方向。"""
+    if corr.get("direction"):
+        return corr["direction"]
+    park = item.get("park") or ""
+    reg = dev_reg.get((park, item.get("osd_camera") or "")) or dev_reg.get((park, item.get("camera_key") or ""))
+    if reg:
+        loc, d = reg
+        if d:
+            return d
+        if loc == "卸货区":
+            return "unload"
+    return ""
+
+
+def _enrich_items_with_annotations_and_status(db, items: list[dict]) -> tuple[dict[int, dict], dict]:
+    """统一回填人工标注（环节/方向/车牌/颜色/车型/状态）与设备字典，再推导逐张进度状态。"""
+    corrections = fetch_label_corrections(db, [it["id"] for it in items])
+    dev_reg = _load_device_registry(db)
+    for item in items:
+        corr = corrections.get(item["id"]) or {}
+        if "stage" in corr:
+            item["stage"] = corr["stage"]
+        if "plate" in corr and corr["plate"]:
+            item["plate_final"] = corr["plate"]
+        if "color" in corr and corr["color"]:
+            item["vehicle_color"] = corr["color"]
+        if "type" in corr and corr["type"]:
+            item["vehicle_type"] = corr["type"]
+        if "time" in corr and corr["time"] and item.get("date"):
+            item["capture_time"] = f"{item['date']} {corr['time']}"
+        dir_ov = _resolve_item_direction(item, corr, dev_reg)
+        if dir_ov:
+            item["_dir_override"] = dir_ov
+    attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
+    for item in items:
+        corr = corrections.get(item["id"]) or {}
+        if "status" in corr:
+            item["progress_status"] = corr["status"]
+            item["progress_source"] = "manual"
+            item["progress_assumed"] = False
+        else:
+            item.setdefault("progress_source", "auto")
+    return corrections, dev_reg
+
+
 def fetch_label_corrections(db, capture_ids) -> dict[int, dict]:
-    """人工修正映射 {capture_id: {'stage'/'direction'/'status': 值}}。"""
+    """人工修正映射 {capture_id: {'stage'/'direction'/'status'/'plate'/'color'/'type'/'time': 值}}。"""
     ids = sorted({int(i) for i in capture_ids if i})
     if not ids:
         return {}
     placeholders = ",".join("?" * len(ids))
     rows = db.execute(
         f"""SELECT capture_id, corrected_stage, corrected_direction,
-                   corrected_status
+                   corrected_status, corrected_plate, corrected_color,
+                   corrected_type, corrected_time
             FROM capture_annotations WHERE capture_id IN ({placeholders})""",
         ids,
     ).fetchall()
@@ -1007,7 +1147,15 @@ def fetch_label_corrections(db, capture_ids) -> dict[int, dict]:
         if (row["corrected_direction"] or ""):
             item["direction"] = row["corrected_direction"]
         if (row["corrected_status"] or ""):
-            item["status"] = row["corrected_status"]
+            item["status"] = _normalize_progress_status(row["corrected_status"])
+        if (row["corrected_plate"] or ""):
+            item["plate"] = row["corrected_plate"]
+        if (row["corrected_color"] or ""):
+            item["color"] = row["corrected_color"]
+        if (row["corrected_type"] or ""):
+            item["type"] = row["corrected_type"]
+        if (row["corrected_time"] or ""):
+            item["time"] = row["corrected_time"]
         if item:
             out[int(row["capture_id"])] = item
     return out
@@ -1133,45 +1281,14 @@ def order_detail(order_id: str):
         ).fetchone()
         summary = order_summary(db, order_id, park if park else parks[0])
         items = annotate_order_plates([dict(row) for row in rows], db)
-        # 人工修正优先：环节覆盖 → 逐张推导（含方向）→ 状态 override
-        corrections = fetch_label_corrections(db, [r["id"] for r in rows])
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "stage" in corr:
-                item["stage"] = corr["stage"]
-            if "direction" in corr:
-                item["_dir_override"] = corr["direction"]
-        attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "status" in corr:
-                item["progress_status"] = corr["status"]
-                item["progress_source"] = "manual"
-                item["progress_assumed"] = False
-            else:
-                item.setdefault("progress_source", "auto")
-        events = [(it["capture_time"], it["stage"],
-                   (corrections.get(it["id"]) or {}).get("direction")
-                   or _event_direction(it.get("osd_camera") or "")
-                   or _event_direction(it.get("camera_key") or ""))
-                  for it in items
-                  if it.get("capture_time")
-                  and ((it.get("capture_status") or "") != "no_vehicle"
-                       or (it.get("stage") == "抓拍" and bool(it.get("osd_plate")) and bool(it.get("osd_camera"))))]
-        # 订单时点锚点 = 合成事件（gate_out/gate_in/weigh_in），保存即生效
-        for a in db.execute(
-                """SELECT kind, anchor_time FROM manual_order_anchors
-                   WHERE coalesce(park,'')=? AND order_id=?
-                     AND kind IN ('gate_in','gate_out','weigh_in')""",
-                (park if park else parks[0], order_id)).fetchall():
-            stage, direction = {"gate_out": ("抓拍", "out"),
-                                "gate_in": ("抓拍", "in"),
-                                "weigh_in": ("入磅", "")}[a["kind"]]
-            events.append((a["anchor_time"], stage, direction))
-        th = flow_thresholds(db, park if park else parks[0])
+        # 人工修正与设备字典优先：统一回填环节/方向/属性 → 逐张推导 → 状态 override
+        _enrich_items_with_annotations_and_status(db, items)
+        target_park = park if park else parks[0]
+        events = fetch_progress_events(db, [order_id]).get((target_park, order_id), [])
+        th = flow_thresholds(db, target_park)
     if not rows:
         return jsonify({"error": "订单不存在", "items": []}), 404
-    response = {"order_id": order_id, "park": park if park else parks[0],
+    response = {"order_id": order_id, "park": target_park,
                 "order_time": summary["order_time"], "plate": summary["plate"],
                 "attributes": dict(attrs) if attrs else None,
                 "items": items}
@@ -1235,7 +1352,9 @@ def search():
                     ORDER BY date DESC, capture_time DESC, id DESC LIMIT ?""",
                 parameters,
             ).fetchall()
-    return jsonify([dict(row) for row in rows])
+        items = [dict(row) for row in rows]
+        _enrich_items_with_annotations_and_status(db, items)
+    return jsonify(items)
 
 
 @app.route("/api/facets")
@@ -1437,15 +1556,7 @@ def track():
         else:
             return jsonify([])
         items = annotate_order_plates([dict(row) for row in rows], db)
-        corrections = fetch_label_corrections(db, [it["id"] for it in items])
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "stage" in corr:
-                item["stage"] = corr["stage"]
-            if "direction" in corr:
-                item["_dir_override"] = corr["direction"]
-        attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
-        apply_status_overrides(db, items)
+        _enrich_items_with_annotations_and_status(db, items)
     return jsonify(items)
 
 
@@ -2615,7 +2726,7 @@ def fetch_status_overrides(db: sqlite3.Connection, capture_ids) -> dict[int, str
               AND coalesce(corrected_status,'')!=''""",
         ids,
     ).fetchall()
-    return {int(r["capture_id"]): r["corrected_status"] for r in rows}
+    return {int(r["capture_id"]): _normalize_progress_status(r["corrected_status"]) for r in rows}
 
 
 def _capture_label_state(db: sqlite3.Connection, capture_id: int) -> dict | None:
@@ -2707,7 +2818,7 @@ def label_capture_save():
         value = fields.get(name)
         return "" if value is None else str(value).strip()
 
-    status = field("corrected_status")
+    status = _normalize_progress_status(field("corrected_status"))
     stage_sent = "corrected_stage" in fields
     stage = field("corrected_stage")
     direction_sent = "corrected_direction" in fields
@@ -2795,6 +2906,9 @@ def label_capture_save():
         if stage and not stage_keep_existing:
             write_backs += ["stage=?", "stage_rank=?"]
             write_params += [stage, build_db.STAGE_RANK.get(stage, -1)]
+        if direction_sent and direction in ("in", "out"):
+            write_backs.append("osd_camera=?")
+            write_params.append("大门抓拍出" if direction == "out" else "大门抓拍进")
         if color:
             write_backs += ["vehicle_color=?", "vehicle_color_conf=1.0"]
             write_params.append(color)
@@ -3036,36 +3150,21 @@ def label_order_detail():
                 [order_id, *park_params],
             ).fetchall()
         items = annotate_order_plates([dict(r) for r in rows], db)
-        corrections = fetch_label_corrections(db, [it["id"] for it in items])
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "stage" in corr:
-                item["stage"] = corr["stage"]
-            if "direction" in corr:
-                item["_dir_override"] = corr["direction"]
-        attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
+        _enrich_items_with_annotations_and_status(db, items)
         overrides = fetch_status_overrides(db, [it["id"] for it in items])
         annotations = {}
-        if overrides:
-            marks = list(overrides)
-            placeholders = ",".join("?" * len(marks))
+        if items:
+            all_ids = [it["id"] for it in items]
+            placeholders = ",".join("?" * len(all_ids))
             for r in db.execute(
                 f"""SELECT capture_id, corrected_status, corrected_stage,
                            corrected_direction, corrected_color, corrected_type,
                            corrected_time, no_vehicle_manual, corrected_plate,
                            usability, notes, annotator
                     FROM capture_annotations WHERE capture_id IN ({placeholders})""",
-                marks,
+                all_ids,
             ).fetchall():
                 annotations[r["capture_id"]] = dict(r)
-        for item in items:
-            ov = overrides.get(item["id"])
-            if ov:
-                item["progress_status"] = ov
-                item["progress_source"] = "manual"
-                item["progress_assumed"] = False
-            else:
-                item["progress_source"] = "auto"
         anchors = [dict(r) for r in db.execute(
             """SELECT id, kind, anchor_time, annotator, note
                FROM manual_order_anchors WHERE park=? AND order_id=?
@@ -3074,12 +3173,7 @@ def label_order_detail():
             "SELECT device, location, direction FROM manual_device_registry WHERE park=?",
             (park,)).fetchall()]
         th = flow_thresholds(db, park)
-        events = [(it["capture_time"], it["stage"],
-                   "in" if "进" in (it.get("osd_camera") or "")
-                   else ("out" if "出" in (it.get("osd_camera") or "") else ""))
-                  for it in items
-                  if it.get("capture_time")
-                  and (it.get("capture_status") or "") != "no_vehicle"]
+        events = fetch_progress_events(db, [order_id]).get((park, order_id), [])
     data = {"order_id": order_id, "park": park, "parks": parks,
             "items": items, "annotations": annotations,
             "anchors": anchors, "devices": devices,
@@ -3568,42 +3662,12 @@ def open_order_detail(order_id: str):
             (order_id, park if park else parks[0]),
         ).fetchone()
         summary = order_summary(db, order_id, park if park else parks[0])
-        th = flow_thresholds(db, park if park else parks[0])
+        target_park = park if park else parks[0]
+        th = flow_thresholds(db, target_park)
         items = [dict(row) for row in rows]
-        corrections = fetch_label_corrections(db, [it["id"] for it in items])
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "stage" in corr:
-                item["stage"] = corr["stage"]
-            if "direction" in corr:
-                item["_dir_override"] = corr["direction"]
-        attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
-        for item in items:
-            corr = corrections.get(item["id"]) or {}
-            if "status" in corr:
-                item["progress_status"] = corr["status"]
-                item["progress_source"] = "manual"
-                item["progress_assumed"] = False
-            else:
-                item.setdefault("progress_source", "auto")
-        events = [(it["capture_time"], it["stage"],
-                   (corrections.get(it["id"]) or {}).get("direction")
-                   or _event_direction(it.get("osd_camera") or "")
-                   or _event_direction(it.get("camera_key") or ""))
-                  for it in items
-                  if it.get("capture_time")
-                  and ((it.get("capture_status") or "") != "no_vehicle"
-                       or (it.get("stage") == "抓拍" and bool(it.get("osd_plate")) and bool(it.get("osd_camera"))))]
-        for a in db.execute(
-                """SELECT kind, anchor_time FROM manual_order_anchors
-                   WHERE coalesce(park,'')=? AND order_id=?
-                     AND kind IN ('gate_in','gate_out','weigh_in')""",
-                (park if park else parks[0], order_id)).fetchall():
-            stage, direction = {"gate_out": ("抓拍", "out"),
-                                "gate_in": ("抓拍", "in"),
-                                "weigh_in": ("入磅", "")}[a["kind"]]
-            events.append((a["anchor_time"], stage, direction))
-    data = {"order_id": order_id, "park": park if park else parks[0],
+        _enrich_items_with_annotations_and_status(db, items)
+        events = fetch_progress_events(db, [order_id]).get((target_park, order_id), [])
+    data = {"order_id": order_id, "park": target_park,
             "order_time": summary["order_time"], "plate": summary["plate"],
             "attributes": dict(attrs) if attrs else None,
             "items": items}

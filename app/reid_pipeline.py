@@ -81,7 +81,7 @@ class PaddleVehicleCropper:
         labels = getattr(self.detector.pred_config, "labels", []) or []
         self.labels = [str(label).lower() for label in labels]
 
-    def detect(self, image: Image.Image) -> list[dict[str, Any]]:
+    def detect(self, image: Image.Image, min_score: float | None = None) -> list[dict[str, Any]]:
         import cv2
 
         rgb = np.asarray(image.convert("RGB"))
@@ -91,13 +91,14 @@ class PaddleVehicleCropper:
         if boxes is None:
             return []
         count = int(result.get("boxes_num", [len(boxes)])[0])
+        thresh = self.threshold if min_score is None else float(min_score)
         found: list[dict[str, Any]] = []
         for row in np.asarray(boxes)[:count]:
             if len(row) < 6:
                 continue
             class_id, score, x1, y1, x2, y2 = row[:6]
             score = float(score)
-            if score < self.threshold:
+            if score < thresh:
                 continue
             class_id = int(class_id)
             label = self.labels[class_id] if class_id < len(self.labels) else str(class_id)
@@ -113,6 +114,9 @@ class PaddleVehicleCropper:
         vtype: str = "",
         stage: str = "",
         has_large: bool = True,
+        anchor: tuple[float, float] | None = None,
+        disable_tiny_penalty: bool = False,
+        ref_height: int | None = None,
     ) -> float:
         """单个检测框的主车几何+属性综合得分（越高越像前景主车）。
 
@@ -120,7 +124,8 @@ class PaddleVehicleCropper:
         - 置信度温和饱和（<=0.85 开方）：避免车尾/大角度货车（0.50~0.65）
           被远景停放小轿车（0.95）拉开近 2 倍差距；
         - 面积权重 0.45（原 0.25 偏平）：前景大货车相对背景小车优势更明确；
-        - 中心锚点设在画幅中下偏中 (0.50, 0.55) 贴合地磅/车道位置；
+        - 中心锚点默认设在画幅中下偏中 (0.50, 0.55) 贴合地磅/车道位置；命中机位
+          ROI 有效区规则时改用 ROI 中心，并免除 area < 2% 的 tiny_penalty；
         - 贴左右边缘的小框（面积 <8% 且触边 2%）降权，过滤场边停放车；
         - 过磅场景（入磅/出磅/质检）中，货车优先于小轿车/SUV（全帧仅有
           小轿车时相对顺序不变）。
@@ -129,17 +134,21 @@ class PaddleVehicleCropper:
 
         x1, y1, x2, y2 = det["box"]
         bx, by = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        area = max(0.0, (x2 - x1) * (y2 - y1)) / float(max(1, width * height))
+        eff_h = ref_height if (ref_height and ref_height > 0) else height
+        area = max(0.0, (x2 - x1) * (y2 - y1)) / float(max(1, width * eff_h))
         score_term = min(max(float(det.get("score", 0.0)), 0.1), 0.85) ** 0.5
         area_term = max(area, 1e-4) ** 0.45
-        dist = math.hypot((bx - width * 0.50) / max(1, width),
-                          (by - height * 0.55) / max(1, height))
+        ax, ay = anchor if anchor is not None else (0.50, 0.55)
+        dist = math.hypot((bx - width * ax) / max(1, width),
+                          (by - eff_h * ay) / max(1, eff_h))
         center_term = (1.0 - min(dist, 0.75)) ** 1.25
         edge_penalty = (
             0.72 if (area < 0.08 and (x1 < width * 0.02 or x2 > width * 0.98))
             else 1.0
         )
-        tiny_penalty = 0.50 if (has_large and area < 0.02) else 1.0
+        tiny_penalty = 1.0 if disable_tiny_penalty else (
+            0.50 if (has_large and area < 0.02) else 1.0
+        )
         type_mult = 1.0
         vt = (vtype or "").lower()
         if vt:
@@ -160,11 +169,15 @@ class PaddleVehicleCropper:
         height: int,
         attrs: list[dict[str, Any] | None] | None = None,
         stage: str = "",
+        anchor: tuple[float, float] | None = None,
+        disable_tiny_penalty: bool = False,
+        ref_height: int | None = None,
     ) -> dict[str, Any]:
         """主体车辆选择：饱和置信度 × 面积^0.45 × 中心度 × 贴边过滤 × 过磅货车先验。"""
+        eff_h = ref_height if (ref_height and ref_height > 0) else height
         has_large = any(
             max(0.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]))
-            >= width * height * 0.02
+            >= width * eff_h * 0.02
             for d in detections
         )
         best, best_score = detections[0], -1.0
@@ -173,7 +186,9 @@ class PaddleVehicleCropper:
             if attrs and idx < len(attrs) and attrs[idx]:
                 vtype = str(attrs[idx].get("type") or "")
             s = cls.score_candidate(
-                det, width, height, vtype=vtype, stage=stage, has_large=has_large
+                det, width, height, vtype=vtype, stage=stage, has_large=has_large,
+                anchor=anchor, disable_tiny_penalty=disable_tiny_penalty,
+                ref_height=eff_h,
             )
             if s > best_score:
                 best, best_score = det, s
@@ -399,6 +414,246 @@ def aggregate_order_attributes(db: sqlite3.Connection) -> int:
     return updated
 
 
+def video_frame_height(image: Image.Image) -> int:
+    """剥离抓拍图底部纯黑 OSD 文字条，返回有效视频画面的像素高度。
+
+    与 build_db._find_black_footer_y 同口径：若图像底部 30% 存在 >=60px 连续纯黑带
+    （灰阶 <20 的像素占比 >=45%），返回其上边界行号；否则返回整图高度。
+    """
+    width, height = image.size
+    if height < 120:
+        return height
+    y_start = int(height * 0.70)
+    tail = np.asarray(image.crop((0, y_start, width, height)).convert("L"))
+    black_frac = (tail < 20).mean(axis=1)
+    y_rel = tail.shape[0]
+    for row_idx in range(tail.shape[0] - 1, -1, -1):
+        if black_frac[row_idx] >= 0.45:
+            y_rel = row_idx
+        else:
+            break
+    y_abs = y_start + y_rel
+    return y_abs if (height - y_abs) >= 60 else height
+
+
+def load_camera_roi_rules(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    """读取已启用的机位 ROI 规则（按 park/camera/stages 过滤主车或排除固定停车位）。"""
+    try:
+        rows = db.execute(
+            """SELECT id, coalesce(park,'') AS park, camera, coalesce(stages,'') AS stages,
+                      coalesce(mode,'include') AS mode, roi,
+                      coalesce(min_area, 0.004) AS min_area,
+                      coalesce(min_overlap, 0.82) AS min_overlap,
+                      coalesce(note,'') AS note
+               FROM camera_roi_rules WHERE coalesce(enabled, 1)=1 ORDER BY id"""
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    rules: list[dict[str, Any]] = []
+    for r in rows:
+        try:
+            roi = [float(v) for v in json.loads(r["roi"])]
+            if len(roi) != 4 or roi[2] <= roi[0] or roi[3] <= roi[1]:
+                continue
+        except (TypeError, ValueError):
+            continue
+        stage_set = {s.strip() for s in str(r["stages"] or "").split(",") if s.strip()}
+        rules.append({
+            "id": int(r["id"]),
+            "park": str(r["park"] or ""),
+            "camera": str(r["camera"] or ""),
+            "stages": stage_set,
+            "mode": str(r["mode"] or "include").lower(),
+            "roi": roi,
+            "min_area": float(r["min_area"]),
+            "min_overlap": float(r["min_overlap"]),
+            "note": str(r["note"] or ""),
+        })
+    return rules
+
+
+def match_camera_roi_rules(
+    rules: list[dict[str, Any]],
+    park: str,
+    osd_camera: str,
+    stage: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按 (park, osd_camera, stage) 匹配生效的 (include_rules, exclude_rules)。
+
+    同模式下若存在指定园区的规则，优先于通配园区（park=''）规则。
+    """
+    if not rules or not osd_camera:
+        return [], []
+    inc_exact, inc_any = [], []
+    exc_exact, exc_any = [], []
+    for r in rules:
+        if r["camera"] != osd_camera:
+            continue
+        if r["stages"] and stage not in r["stages"]:
+            continue
+        if r["park"] and r["park"] != park:
+            continue
+        is_exact = bool(r["park"])
+        if r["mode"] == "exclude":
+            (exc_exact if is_exact else exc_any).append(r)
+        else:
+            (inc_exact if is_exact else inc_any).append(r)
+    return (inc_exact or inc_any), (exc_exact or exc_any)
+
+
+def filter_detections_by_camera_roi(
+    detections: list[dict[str, Any]],
+    width: int,
+    video_h: int,
+    include_rules: list[dict[str, Any]],
+    exclude_rules: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """按机位 ROI 规则过滤检测框（坐标系为剥离黑底 OSD 后的纯画面宽高）。
+
+    - exclude：框中心落在排除区内且 重叠面积/框面积 >= min_overlap 时剔除（避免靠墙停放
+      的无关车辆被选为主车，同时不误伤主体伸入车道的近景/行驶车辆）；
+    - include：仅保留中心落在有效区内且纯画面面积占比 >= min_area 的目标（如远景地磅区）。
+    """
+    meta: dict[str, Any] = {
+        "active_include": bool(include_rules),
+        "active_exclude": bool(exclude_rules),
+        "roi_anchor": None,
+        "min_area": 0.02,
+        "excluded_count": 0,
+        "reject_reason": "",
+    }
+    if not detections or (not include_rules and not exclude_rules):
+        return detections, meta
+    w = float(max(1, width))
+    h = float(max(1, video_h))
+
+    kept: list[dict[str, Any]] = []
+    for det in detections:
+        x1, y1, x2, y2 = det["box"]
+        nx1, ny1, nx2, ny2 = x1 / w, y1 / h, x2 / w, y2 / h
+        cx, cy = (nx1 + nx2) / 2.0, (ny1 + ny2) / 2.0
+        narea = max(0.0, (nx2 - nx1) * (ny2 - ny1))
+        is_excluded = False
+        for rule in exclude_rules:
+            rx1, ry1, rx2, ry2 = rule["roi"]
+            if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+                ix = max(0.0, min(nx2, rx2) - max(nx1, rx1))
+                iy = max(0.0, min(ny2, ry2) - max(ny1, ry1))
+                ioa = (ix * iy) / max(narea, 1e-9)
+                if ioa >= rule["min_overlap"]:
+                    is_excluded = True
+                    break
+        if is_excluded:
+            meta["excluded_count"] += 1
+            continue
+        kept.append(det)
+
+    if not kept:
+        meta["reject_reason"] = "机位排除区内无关车辆，无有效主车"
+        return [], meta
+
+    if include_rules:
+        in_roi: list[dict[str, Any]] = []
+        matched_rule: dict[str, Any] | None = None
+        for det in kept:
+            x1, y1, x2, y2 = det["box"]
+            nx1, ny1, nx2, ny2 = x1 / w, y1 / h, x2 / w, y2 / h
+            cx, cy = (nx1 + nx2) / 2.0, (ny1 + ny2) / 2.0
+            narea = max(0.0, (nx2 - nx1) * (ny2 - ny1))
+            for rule in include_rules:
+                rx1, ry1, rx2, ry2 = rule["roi"]
+                if rx1 <= cx <= rx2 and ry1 <= cy <= ry2 and narea >= rule["min_area"]:
+                    in_roi.append(det)
+                    if matched_rule is None:
+                        matched_rule = rule
+                    break
+        if not in_roi:
+            meta["reject_reason"] = "机位ROI有效区内未检测到主车"
+            return [], meta
+        rx1, ry1, rx2, ry2 = matched_rule["roi"]
+        meta["roi_anchor"] = ((rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0)
+        meta["min_area"] = min(r["min_area"] for r in include_rules)
+        return in_roi, meta
+
+    return kept, meta
+
+
+def reset_roi_affected_captures(
+    db_path: Path,
+    park: str = "",
+    camera: str = "",
+    stages: str = "",
+) -> dict[str, int]:
+    """按已启用的 camera_roi_rules 清空命中抓拍的检测/属性/车牌/特征，供增量局部重跑。
+
+    保护人工框选（manual_box_edits）与隔离园区；人工已标车牌/颜色/车型仍由后续阶段保留。
+    """
+    db = sqlite3.connect(db_path, timeout=60)
+    db.isolation_level = None
+    db.row_factory = sqlite3.Row
+    build_db.ensure_schema(db)
+    rules = load_camera_roi_rules(db)
+    stage_filter = {s.strip() for s in (stages or "").split(",") if s.strip()}
+    if not rules:
+        db.close()
+        return {"rules": 0, "reset": 0}
+
+    rows = db.execute(
+        """SELECT id, coalesce(park,'') AS park, coalesce(osd_camera,'') AS osd_camera,
+                  coalesce(stage,'') AS stage, coalesce(osd_plate,'') AS osd_plate
+           FROM captures
+           WHERE coalesce(osd_camera,'')!=''
+             AND coalesce(park,'') NOT LIKE ?
+             AND id NOT IN (SELECT capture_id FROM manual_box_edits)""",
+        (build_db.QUARANTINE_PARK_LIKE,),
+    ).fetchall()
+    man_plates: dict[int, str] = {}
+    try:
+        for r in db.execute(
+            "SELECT capture_id, corrected_plate FROM capture_annotations WHERE coalesce(corrected_plate,'')!=''"
+        ):
+            man_plates[int(r[0])] = str(r[1])
+    except sqlite3.OperationalError:
+        pass
+
+    target_ids: list[tuple[int, str]] = []
+    for r in rows:
+        if park and r["park"] != park:
+            continue
+        if camera and r["osd_camera"] != camera:
+            continue
+        if stage_filter and r["stage"] not in stage_filter:
+            continue
+        inc, exc = match_camera_roi_rules(rules, r["park"], r["osd_camera"], r["stage"])
+        if inc or exc:
+            target_ids.append((int(r["id"]), str(r["osd_plate"] or "")))
+
+    for cid, osd_plate in target_ids:
+        db.execute("DELETE FROM vehicle_instances WHERE capture_id=?", (cid,))
+        mp = man_plates.get(cid, "")
+        if mp:
+            pf, pconf, psrc = mp, 1.0, "人工标注"
+        elif osd_plate:
+            pf, pconf, psrc = osd_plate, 0.7, "摄像头OSD"
+        else:
+            pf, pconf, psrc = None, None, ""
+        db.execute(
+            """UPDATE captures SET
+                 vehicle_crop_path=NULL, vehicle_box=NULL, crop_source=NULL,
+                 vehicle_det_score=NULL, detection_count=NULL,
+                 vehicle_color=NULL, vehicle_color_conf=NULL,
+                 vehicle_type=NULL, vehicle_type_conf=NULL, attr_model_version=NULL,
+                 lpr_plate=NULL, lpr_conf=NULL, lpr_attempted_at=NULL,
+                 plate_final=?, plate_confidence=?, recognition_source=?,
+                 reid_embedding=NULL, reid_source=NULL,
+                 capture_status='vehicle', status_reason=NULL
+               WHERE id=?""",
+            (pf, pconf, psrc, cid),
+        )
+    db.close()
+    return {"rules": len(rules), "reset": len(target_ids)}
+
+
 def detect_pass(
     db_path: Path,
     output_dir: Path,
@@ -435,17 +690,20 @@ def detect_pass(
         # 已有裁剪图的帧是早期版本的检测产物，不可能再产生实例记录；
         # 不排除会永久挂起在待处理队列里（每轮 GPU 都被重选又跳过）。
         where += " AND vehicle_crop_path IS NULL"
-    sql = (f"SELECT id, filepath, coalesce(stage,'') AS stage FROM captures WHERE {where} "
+    sql = (f"SELECT id, filepath, coalesce(park,'') AS park, "
+           f"coalesce(osd_camera,'') AS osd_camera, coalesce(stage,'') AS stage "
+           f"FROM captures WHERE {where} "
            "ORDER BY date, order_id, stage_rank, filename")
     params: tuple[Any, ...] = (build_db.QUARANTINE_PARK_LIKE,)
     if limit:
         sql += " LIMIT ?"
-        params = (limit,)
+        params = (build_db.QUARANTINE_PARK_LIKE, limit)
+    roi_rules = load_camera_roi_rules(db)
     rows = db.execute(sql, params).fetchall()
     processed = no_vehicle = skipped = 0
     print(
-        f"[detect] 开始处理 {len(rows)} 张抓拍：PaddleDetection 检测/裁剪 -> 车辆属性；"
-        "未检测到车辆的图片会标记 no_vehicle 并跳过。",
+        f"[detect] 开始处理 {len(rows)} 张抓拍（生效机位ROI规则 {len(roi_rules)} 条）："
+        "PaddleDetection 检测/裁剪 -> 车辆属性；未检测到车辆的图片会标记 no_vehicle 并跳过。",
         flush=True,
     )
     for row in rows:
@@ -465,7 +723,18 @@ def detect_pass(
         try:
             with Image.open(source) as opened:
                 image = ImageOps.exif_transpose(opened).convert("RGB")
+            width, height = image.size
+            stage = str(row["stage"] or "")
             detections = detector.detect(image)
+            # 入磅/出磅俯拍满载粮车车尾得分常落在 0.20~0.34：常规阈值 0.35 漏检时
+            # 降到 0.20 复检一次（仅保留面积 >=2% 的前景大框，防空磅误检）。
+            if not detections and stage in ("入磅", "出磅") and detector.threshold > 0.20:
+                low_dets = detector.detect(image, min_score=0.20)
+                detections = [
+                    d for d in low_dets
+                    if max(0.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]))
+                    >= width * height * 0.02
+                ]
             db.execute("UPDATE captures SET detection_count=? WHERE id=?",
                        (len(detections), capture_id))
             if not detections:
@@ -480,8 +749,27 @@ def detect_pass(
                 )
                 no_vehicle += 1
                 continue
-            width, height = image.size
-            stage = str(row["stage"] or "")
+            park = str(row["park"] or "")
+            osd_camera = str(row["osd_camera"] or "")
+            inc_rules, exc_rules = match_camera_roi_rules(roi_rules, park, osd_camera, stage)
+            video_h = video_frame_height(image) if (inc_rules or exc_rules) else height
+            detections, roi_meta = filter_detections_by_camera_roi(
+                detections, width, video_h, inc_rules, exc_rules
+            )
+            if not detections:
+                db.execute(
+                    """UPDATE captures SET capture_status='no_vehicle',
+                              status_reason=?,
+                              vehicle_crop_path=NULL, vehicle_box=NULL,
+                              reid_embedding=NULL, reid_source=NULL,
+                              crop_source=NULL, vehicle_det_score=NULL
+                       WHERE id=?""",
+                    (roi_meta["reject_reason"] or "机位ROI规则过滤后无有效车辆", capture_id),
+                )
+                no_vehicle += 1
+                continue
+            min_cand_area = roi_meta["min_area"] if roi_meta["active_include"] else 0.015
+            min_inst_area = roi_meta["min_area"] if roi_meta["active_include"] else 0.02
             # 若存在多个候选框且启用属性模型：先对前 6 个有效框跑属性（后续建档直接复用，
             # 零额外推理开销），让 choose_main 在过磅场景优先选中前景货车而非场边小轿车。
             cand_cache: dict[int, tuple[Image.Image, list[int], dict[str, Any] | None]] = {}
@@ -492,7 +780,7 @@ def detect_pass(
                     x1, y1, x2, y2 = det["box"]
                     if eval_count >= 6:
                         break
-                    if idx > 0 and (det["score"] < 0.35 or (x2 - x1) * (y2 - y1) < width * height * 0.015):
+                    if idx > 0 and (det["score"] < 0.35 or (x2 - x1) * (y2 - y1) < width * video_h * min_cand_area):
                         continue
                     c_img, c_box = detector.crop(image, det)
                     c_attr = attr.predict(c_img)
@@ -500,7 +788,10 @@ def detect_pass(
                     cand_attrs[idx] = c_attr
                     eval_count += 1
             chosen = detector.choose_main(
-                detections, width, height, attrs=cand_attrs if cand_cache else None, stage=stage
+                detections, width, height, attrs=cand_attrs if cand_cache else None, stage=stage,
+                anchor=roi_meta["roi_anchor"],
+                disable_tiny_penalty=roi_meta["active_include"],
+                ref_height=video_h,
             )
             chosen_idx = detections.index(chosen)
             if chosen_idx in cand_cache:
@@ -539,7 +830,7 @@ def detect_pass(
             )
             # ---- 每车一条记录：同帧其余检测目标各自建档（无关车辆由此分开）。
             # 主体车辆为 instance_index=0，其余按分数取至多 5 个
-            # （分数 >=0.5 且面积 >=2%，过滤边缘碎片框）。
+            # （分数 >=0.5 且面积 >=min_inst_area，过滤边缘碎片框）。
             instance_index = 0
             db.execute(
                 """INSERT INTO vehicle_instances
@@ -556,7 +847,7 @@ def detect_pass(
                 if det["score"] < 0.5:
                     continue
                 x1, y1, x2, y2 = det["box"]
-                if (x2 - x1) * (y2 - y1) < width * height * 0.02:
+                if (x2 - x1) * (y2 - y1) < width * video_h * min_inst_area:
                     continue
                 if instance_index >= 5:
                     break
@@ -1202,9 +1493,11 @@ def correct_pass(
         (build_db.QUARANTINE_PARK_LIKE,),
     ):
         order_group.setdefault((park, oid), vid)
+    roi_rules = load_camera_roi_rules(db)
     suspicious = []
     for row in db.execute(
         """SELECT id, filepath, coalesce(park,'') AS park, order_id, coalesce(stage,'') AS stage,
+                  coalesce(osd_camera,'') AS osd_camera,
                   vehicle_crop_path, vehicle_box, vehicle_det_score,
                   vehicle_color, vehicle_type, vehicle_type_conf, vehicle_id, status_reason
            FROM captures
@@ -1252,30 +1545,42 @@ def correct_pass(
                 image = ImageOps.exif_transpose(opened).convert("RGB")
             width, height = image.size
             stage = str(row["stage"] or "")
+            park = str(row["park"] or "")
+            osd_camera = str(row["osd_camera"] or "")
+            inc_rules, exc_rules = match_camera_roi_rules(roi_rules, park, osd_camera, stage)
+            video_h = video_frame_height(image) if (inc_rules or exc_rules) else height
             current_box = json.loads(row["vehicle_box"]) if row["vehicle_box"] else None
             if not current_box or len(current_box) != 4:
                 skipped += 1
                 continue
-            cur_area = max(0.0, (current_box[2] - current_box[0]) * (current_box[3] - current_box[1])) / float(max(1, width * height))
+            cur_area = max(0.0, (current_box[2] - current_box[0]) * (current_box[3] - current_box[1])) / float(max(1, width * video_h))
             cur_det = {"box": current_box, "score": float(row["vehicle_det_score"] or 0.7)}
-            cur_geom = PaddleVehicleCropper.score_candidate(
-                cur_det, width, height, vtype=str(row["vehicle_type"] or ""), stage=stage
-            )
             detections = detector.detect(image)
+            detections, roi_meta = filter_detections_by_camera_roi(
+                detections, width, video_h, inc_rules, exc_rules
+            )
+            min_cand_area = roi_meta["min_area"] if roi_meta["active_include"] else 0.02
+            cur_geom = PaddleVehicleCropper.score_candidate(
+                cur_det, width, height, vtype=str(row["vehicle_type"] or ""), stage=stage,
+                anchor=roi_meta["roi_anchor"], disable_tiny_penalty=roi_meta["active_include"],
+                ref_height=video_h,
+            )
             has_large = any(
-                max(0.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1])) >= width * height * 0.02
+                max(0.0, (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1])) >= width * video_h * 0.02
                 for d in detections
             )
             best, best_score = None, -1e9
             for det in detections[:6]:
                 x1, y1, x2, y2 = det["box"]
-                area = max(0.0, (x2 - x1) * (y2 - y1)) / float(max(1, width * height))
-                if area < 0.02:
+                area = max(0.0, (x2 - x1) * (y2 - y1)) / float(max(1, width * video_h))
+                if area < min_cand_area:
                     continue  # 过小的碎片框不参与
                 crop_c, crop_box = detector.crop(image, det)
                 a = attr.predict(crop_c)
                 geom = PaddleVehicleCropper.score_candidate(
-                    det, width, height, vtype=str(a["type"] or ""), stage=stage, has_large=has_large
+                    det, width, height, vtype=str(a["type"] or ""), stage=stage, has_large=has_large,
+                    anchor=roi_meta["roi_anchor"], disable_tiny_penalty=roi_meta["active_include"],
+                    ref_height=video_h,
                 )
                 # 评分口径：车型一致为主 (+4.0，车型冲突重罚 -4.0)，几何主车度次之 (+3.0*geom)，
                 # 颜色仅作软加分 (+1.0)——绝不允许背景小轿车/SUV 靠颜色盖过地磅大货车。
@@ -1608,7 +1913,18 @@ def main() -> None:
     parser.add_argument("--plate-rec-model", type=Path,
                         default=Path(__file__).resolve().parent.parent
                         / "models/paddledetection/ch_PP-OCRv3_rec_infer")
+    parser.add_argument("--reprocess-roi", action="store_true",
+                        help="仅重置命中已启用 camera_roi_rules 的抓拍并局部重跑（跳过人工框选）")
+    parser.add_argument("--roi-park", default="", help="配合 --reprocess-roi 限定园区")
+    parser.add_argument("--roi-camera", default="", help="配合 --reprocess-roi 限定机位名")
+    parser.add_argument("--roi-stages", default="", help="配合 --reprocess-roi 限定阶段（逗号分隔）")
     args = parser.parse_args()
+
+    if args.reprocess_roi:
+        reset_info = reset_roi_affected_captures(
+            args.db, park=args.roi_park, camera=args.roi_camera, stages=args.roi_stages
+        )
+        print(f"[roi-reset] 已重置命中机位ROI规则的抓拍：{reset_info}", flush=True)
 
     if args.stage == "all":
         # GPU 版 torch 与 paddlepaddle-gpu 的 cuDNN DLL 不能同进程共存，
@@ -1616,7 +1932,19 @@ def main() -> None:
         import subprocess
         import sys
 
-        forward = [arg for arg in sys.argv[1:] if not arg.startswith("--stage")]
+        skip_flags = ("--stage", "--reprocess-roi", "--roi-park", "--roi-camera", "--roi-stages")
+        forward: list[str] = []
+        i = 1
+        while i < len(sys.argv):
+            arg = sys.argv[i]
+            if any(arg == f or arg.startswith(f + "=") for f in skip_flags):
+                if arg in ("--stage", "--roi-park", "--roi-camera", "--roi-stages") and i + 1 < len(sys.argv):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            forward.append(arg)
+            i += 1
         stages = ["detect", "plate", "embed"]
         if not any(a == "--no-attr" for a in forward):
             # attr 增量补算人工重框后清空属性的帧（无待补帧时 0 耗时），再跑 correct 复核

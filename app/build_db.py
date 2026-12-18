@@ -307,6 +307,25 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
           source TEXT NOT NULL DEFAULT 'manual_box',
           edited_at TEXT NOT NULL
         );
+        -- 机位级主车 ROI 规则：按 (park, camera, stages) 约束主车选框区域。
+        -- roi 为归一化 [x1, y1, x2, y2]（以剥离底部纯黑 OSD 条带后的纯画面宽高为基准，
+        -- 使带黑底条的抓拍图与无黑底条的过磅图共享同一物理机位坐标系）：
+        --   mode='include'：仅优先选中心落在 ROI 内且面积>=min_area 的车（如过磅远景地磅区）；
+        --   mode='exclude'：排除中心在 ROI 内且重叠度(IoA)>=min_overlap 的固定停放车。
+        CREATE TABLE IF NOT EXISTS camera_roi_rules (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          park TEXT NOT NULL DEFAULT '',
+          camera TEXT NOT NULL,
+          stages TEXT NOT NULL DEFAULT '',
+          mode TEXT NOT NULL DEFAULT 'include',
+          roi TEXT NOT NULL,
+          min_area REAL NOT NULL DEFAULT 0.004,
+          min_overlap REAL NOT NULL DEFAULT 0.82,
+          note TEXT NOT NULL DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+          UNIQUE(park, camera, stages, mode)
+        );
         CREATE INDEX IF NOT EXISTS idx_order ON captures(order_id);
         CREATE INDEX IF NOT EXISTS idx_date ON captures(date);
         CREATE INDEX IF NOT EXISTS idx_stage ON captures(stage);
@@ -932,6 +951,115 @@ def _parse_osd_camera_and_type(bottom_joined: str) -> tuple[str, str]:
     return camera, vehicle_type
 
 
+def _parse_weigh_camera_watermark(text: str) -> str:
+    """解析入磅/出磅原图右下角白字机位水印（无底部黑条 OSD）。"""
+    joined = re.sub(r"\s+", "", text or "")
+    if not joined:
+        return ""
+    if re.search(r"大门.{0,4}出|(?:抓|抑|批)?拍出", joined):
+        return "大门抓拍出"
+    if re.search(r"大门.{0,4}进|(?:抓|抑|批)?拍进", joined):
+        return "大门抓拍进"
+    if "仓库" in joined:
+        return "仓库抓拍"
+    m = re.search(r"(?:[CcLlZz]?[aeo]mera|Camer)[_\-]*([0OQlI0-9]{1,3})", joined, re.IGNORECASE)
+    if m:
+        digits = (m.group(1).upper()
+                  .replace("O", "0").replace("Q", "0")
+                  .replace("L", "1").replace("I", "1"))
+        digits = re.sub(r"\D", "", digits)
+        if digits:
+            return f"Camera{int(digits):02d}"
+    if re.search(r"[CcLlZz]?[aeo]mera|Camer", joined, re.IGNORECASE):
+        return "Camera01"
+    return ""
+
+
+def _ocr_weigh_camera_watermark(bgr: np.ndarray) -> str:
+    """识别入磅/出磅图右下角白字机位水印（如 大门抓拍出 / Camera 01）。"""
+    import cv2
+
+    height, width = bgr.shape[:2]
+    crop = bgr[int(height * 0.80):height, int(width * 0.62):width]
+    if crop.size == 0:
+        return ""
+    ocr = get_ocr(large=False)
+    res, _ = ocr(crop)
+    joined = "".join(str(t) for _, t, _ in (res or []))
+    cam = _parse_weigh_camera_watermark(joined)
+    if cam:
+        return cam
+    # 强反光/暗背景下白字对比度不足时，用字形白芯掩膜与高反差灰度各兜底一次
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    mask_img = np.where(_cc_text_mask(gray) > 0, 0, 255).astype(np.uint8)
+    for alt in (mask_img, cv2.convertScaleAbs(crop, alpha=1.4, beta=-40)):
+        res2, _ = ocr(alt)
+        cam = _parse_weigh_camera_watermark("".join(str(t) for _, t, _ in (res2 or [])))
+        if cam:
+            return cam
+    return ""
+
+
+def _refresh_weigh_cam_worker(payload: dict) -> dict:
+    import cv2
+
+    cid, filepath = payload["id"], payload["filepath"]
+    data = np.fromfile(str(filepath), dtype=np.uint8)
+    rgb = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if rgb is None:
+        return {"id": cid, "ok": False, "osd_camera": ""}
+    cam = _ocr_weigh_camera_watermark(rgb)
+    return {"id": cid, "ok": bool(cam), "osd_camera": cam}
+
+
+def refresh_weigh_cameras(
+    conn: sqlite3.Connection,
+    park_filter: str = "",
+    limit: int = 0,
+    missing_only: bool = True,
+) -> dict[str, int]:
+    """批量补扫入磅/出磅原图右下角机位水印并写入 captures.osd_camera。"""
+    from concurrent.futures import ProcessPoolExecutor
+
+    ensure_schema(conn)
+    where = "stage IN ('入磅','出磅') AND coalesce(park,'') NOT LIKE ?"
+    params: list = [QUARANTINE_PARK_LIKE]
+    if park_filter:
+        where += " AND coalesce(park,'')=?"
+        params.append(park_filter)
+    if missing_only:
+        where += " AND coalesce(osd_camera,'')=''"
+    sql = f"SELECT id, filepath FROM captures WHERE {where} ORDER BY id"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    payloads = []
+    for cid, fp in rows:
+        abs_p = resolve_stored_path(fp)
+        if abs_p.is_file():
+            payloads.append({"id": int(cid), "filepath": str(abs_p)})
+    if not payloads:
+        return {"selected": 0, "updated": 0, "by_camera": {}}
+    print(f"[refresh-weigh-cam] 开始识别 {len(payloads)} 张过磅图右下角机位水印...", flush=True)
+    updated = 0
+    by_cam: Counter = Counter()
+    with ProcessPoolExecutor(max_workers=min(4, (os.cpu_count() or 4)),
+                             initializer=_ocr_worker_init) as pool:
+        for res in pool.map(_refresh_weigh_cam_worker, payloads, chunksize=8):
+            if not res.get("ok"):
+                continue
+            cam = res["osd_camera"]
+            conn.execute("UPDATE captures SET osd_camera=? WHERE id=?", (cam, res["id"]))
+            by_cam[cam] += 1
+            updated += 1
+            if updated % 200 == 0:
+                conn.commit()
+                print(f"[refresh-weigh-cam] 已识别 {updated}/{len(payloads)}", flush=True)
+    conn.commit()
+    return {"selected": len(payloads), "updated": updated, "by_camera": dict(by_cam)}
+
+
 def fix_opposite_gate_rear_directions(
     conn: sqlite3.Connection,
     park_filter: str = "",
@@ -1336,6 +1464,8 @@ def ocr_capture(payload: dict) -> dict:
                     color = candidate
                     break
         camera, vehicle_type = _parse_osd_camera_and_type(bottom_joined)
+    elif stage in ("入磅", "出磅"):
+        camera = _ocr_weigh_camera_watermark(rgb)
 
     # 顶部失败时才用底部OSD时间兜底（其日期可能被换行切断，写库阶段
     # 仍会按 folder/embedded 校验，不通过则标记 conflict）。
@@ -4278,6 +4408,8 @@ def main() -> None:
                         help="配合 --refresh-osd-footer 只刷新订单内及与订单相关的未关联抓拍（跳过社会过路车）")
     parser.add_argument("--missing-camera-only", action="store_true",
                         help="配合 --refresh-osd-footer 仅补扫 osd_camera 为空的抓拍（快速补齐漏读的大门进/出/仓库机位）")
+    parser.add_argument("--refresh-weigh-cameras", action="store_true",
+                        help="批量识别入磅/出磅图右下角白字机位水印（如 大门抓拍出 / Camera01）并写入 osd_camera")
     parser.add_argument("--replay-manual", action="store_true",
                         help="全库重建后从人工表恢复写回字段（环节/方向/颜色/车型/"
                              "车牌/时间/误检标记），幂等可重复执行")
@@ -4330,6 +4462,11 @@ def main() -> None:
                                   relevant_only=args.relevant_only,
                                   missing_camera_only=args.missing_camera_only)
         print(f"抓拍黑底 OSD 刷新完成：{res}")
+        return
+    if args.refresh_weigh_cameras:
+        res = refresh_weigh_cameras(conn, park_filter=args.park, limit=args.limit,
+                                    missing_only=not args.force_process)
+        print(f"过磅机位水印识别完成：{res}")
         return
     if args.export_training:
         res = export_training_datasets(

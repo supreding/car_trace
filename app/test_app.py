@@ -434,9 +434,9 @@ class ProgressStatusTests(unittest.TestCase):
 
     def test_weighing_then_unloading(self):
         self.assertEqual(self.status([("2026-10-29 11:55:00", "入磅")]), "入磅中")
-        # 入磅超窗口后进入卸货；卸货中的场院抓拍不得回退状态
+        # 入磅超窗口后进入装卸中；装卸中的场院抓拍不得回退状态
         events = [("2026-10-29 10:00:00", "入磅"), ("2026-10-29 10:05:00", "抓拍")]
-        self.assertEqual(self.status(events), "卸货")
+        self.assertEqual(self.status(events), "装卸中")
 
     def test_weighout_and_gate_out(self):
         self.assertEqual(self.status([("2026-10-29 11:20:00", "出磅")]), "出磅中")
@@ -516,13 +516,13 @@ class ProgressStatusTests(unittest.TestCase):
         ]
         self.assertEqual([info["progress_status"] for info in server.compute_capture_statuses(caps)],
                          ["大门进", "等待入磅", "等待入磅", "入磅中",
-                          "卸货", "出磅中", "大门出", "大门出"])
+                          "装卸中", "出磅中", "大门出", "大门出"])
         # 入磅照片自带状态持续分钟数（照片时刻-上磅时刻）
         self.assertEqual(server.compute_capture_statuses(caps)[3]["progress_minutes"], 0)
 
     def test_capture_status_autoheal(self):
         """逐张静默自愈：事件后再无动静超过静默阈值，之后的帧推定大门出；
-        若中途车辆重新被抓拍，静默重置，恢复卸货标注。"""
+        若中途车辆重新被抓拍，静默重置，恢复装卸中标注。"""
         caps = [
             {"id": 1, "capture_time": "2026-10-29 09:00:00", "stage": "入磅", "capture_status": "vehicle"},
             {"id": 2, "capture_time": "2026-10-30 12:00:00", "stage": "抓拍", "capture_status": "vehicle"},
@@ -530,7 +530,7 @@ class ProgressStatusTests(unittest.TestCase):
         ]
         states = server.compute_capture_statuses(caps)
         self.assertEqual(states[0]["progress_status"], "入磅中")
-        self.assertEqual(states[1]["progress_status"], "卸货")  # 重新出现，静默重置
+        self.assertEqual(states[1]["progress_status"], "装卸中")  # 重新出现，静默重置
         self.assertEqual(states[2]["progress_status"], "大门出")
         self.assertTrue(states[2]["progress_assumed"])
         self.assertIn("漏拍", states[2]["progress_note"])
@@ -931,16 +931,16 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertEqual(cams[5], "大门抓拍出")
 
     def test_warehouse_snap_confirms_unloading(self):
-        # 1) 真实订单内：入磅仅 2 分钟后拍到仓库抓拍（CK），按订单既有状态体系实锤「卸货」
+        # 1) 真实订单内：入磅仅 2 分钟后拍到仓库抓拍（CK），统一归入「装卸中」
         events = [
             ("2026-11-10 09:00:00", "入磅", ""),
             ("2026-11-10 09:02:00", "抓拍", "unload"),
         ]
         info = server.compute_progress_status(events, now=datetime(2026, 11, 10, 9, 3, 0))
-        self.assertEqual(info["progress_status"], "卸货")
+        self.assertEqual(info["progress_status"], "装卸中")
         self.assertFalse(info["progress_assumed"])
 
-        # 真实订单内的 CK 抓拍也按订单既有状态机推导（不强行覆盖为装卸中）
+        # 真实订单内的 CK 抓拍同样按订单状态机推导并统一显示「装卸中」
         in_order_caps = [
             {"id": 90, "order_id": "ORD1", "park": "P1", "stage": "入磅",
              "capture_time": "2026-11-10 09:00:00", "osd_camera": "", "capture_status": "vehicle"},
@@ -949,7 +949,7 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         ]
         server.attach_capture_statuses(in_order_caps)
         self.assertEqual(in_order_caps[0]["progress_status"], "入磅中")
-        self.assertEqual(in_order_caps[1]["progress_status"], "卸货")
+        self.assertEqual(in_order_caps[1]["progress_status"], "装卸中")
 
         # 2) 未归入真实订单（未关联图片）的 CK / 仓库抓拍，状态直接为「装卸中」
         caps = [
@@ -1009,6 +1009,39 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
             now=datetime(2026, 11, 6, 14, 52, 0),
         )
         self.assertNotEqual(info["progress_status"], "大门出")
+
+    def test_qc_and_no_vehicle_weigh_never_marked_gate_out(self):
+        """质检（室内无车）与俯拍漏检(no_vehicle)的入磅/出磅照片：
+        即使前序存在早期「大门抓拍出」或处于不同阶段，也不得误标为「大门出」或留空。"""
+        caps = [
+            # 早期大门出（如背向误判或前序过门）
+            {"id": 401, "order_id": "ORD_QC", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-09-21 15:00:00", "osd_camera": "大门抓拍出", "capture_status": "vehicle"},
+            # 室内质检室照片（天然无车）-> 不得标成大门出，应为等待入磅
+            {"id": 402, "order_id": "ORD_QC", "park": "P1", "stage": "质检",
+             "capture_time": "2026-09-21 15:05:00", "osd_camera": "", "capture_status": "no_vehicle"},
+            # 俯拍漏检的入磅照片 -> 仍应为入磅中，不得继承前序大门出
+            {"id": 403, "order_id": "ORD_QC", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-09-21 15:10:00", "osd_camera": "大门抓拍出", "capture_status": "no_vehicle"},
+            # 俯拍漏检的出磅照片（图 2 #9681 场景）-> 仍应为出磅中，不得标成大门出或卸货
+            {"id": 404, "order_id": "ORD_QC", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-09-21 16:00:00", "osd_camera": "", "capture_status": "no_vehicle"},
+            # 出磅后在化验室补拍的质检照片（图 1 #17219 场景）-> 绝不得标成大门出
+            {"id": 405, "order_id": "ORD_QC", "park": "P1", "stage": "质检",
+             "capture_time": "2026-09-21 16:28:33", "osd_camera": "", "capture_status": "no_vehicle"},
+        ]
+        server.attach_capture_statuses(caps)
+        self.assertEqual(
+            [c["progress_status"] for c in caps],
+            ["大门出", "等待入磅", "入磅中", "出磅中", "出磅中"],
+        )
+        # 单独一张位于订单最开头的室内无车质检照，也不得留空
+        solo_qc = [
+            {"id": 406, "order_id": "ORD_SOLO", "park": "P1", "stage": "质检",
+             "capture_time": "2026-11-08 15:08:10", "osd_camera": "", "capture_status": "no_vehicle"},
+        ]
+        server.attach_capture_statuses(solo_qc)
+        self.assertEqual(solo_qc[0]["progress_status"], "等待入磅")
 
 
 if __name__ == "__main__":
