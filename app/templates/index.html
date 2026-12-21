@@ -1294,7 +1294,7 @@
         const normal = items.filter(x => !x.suspect);
         const parkLabel = data.park || items[0]?.park || "";
         mainHead(`订单 ${esc(oid)}`,
-          `${items.length} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")} · 跨 ${new Set(items.map(i => i.date)).size} 个日期文件夹${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
+          `${items.length} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")}${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
         let html = normal.length ? normal.map(tlRow).join("") : '<div class="empty">没有抓拍</div>';
         if (suspect.length) html += suspectGroupHTML(suspect, data.plate, "suspect-order");
         $("tl").innerHTML = html;
