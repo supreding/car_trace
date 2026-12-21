@@ -818,13 +818,11 @@
       <div class="s">${esc((it.first_seen || "").slice(5, 16))} ~ ${esc((it.last_seen || "").slice(11, 19))}</div></div></div>`;
       }
       const t = `订单 ${it.order_id}`;
-      const stBadge = statusBadge(it.progress_status, it.last_event_time, it.last_stage,
-                                  it.progress_assumed, it.progress_note, it.progress_minutes);
       const s = [it.plate ? `车牌 ${esc(it.plate)}` : "", `${it.count}张`, it.date_span > 1 ? `跨${it.date_span}天` : "",
       esc(COLOR_CN[it.vehicle_color] || it.vehicle_color || ""), esc(TYPE_CN[it.vehicle_type] || it.vehicle_type || "")]
         .filter(Boolean).join(" · ");
       const start = esc((it.order_time || it.first_seen || "").slice(0, 16));
-      return `<div class="side-item" data-key="o${esc(it.order_id)}">${img}<div style="min-width:0"><div class="t">${t} ${parkTag} ${stBadge}</div><div class="s">${s}</div>
+      return `<div class="side-item" data-key="o${esc(it.order_id)}">${img}<div style="min-width:0"><div class="t">${t} ${parkTag}</div><div class="s">${s}</div>
     <div class="s">${start}起</div></div></div>`;
     }
 
@@ -1295,9 +1293,7 @@
         const suspect = items.filter(x => x.suspect);
         const normal = items.filter(x => !x.suspect);
         const parkLabel = data.park || items[0]?.park || "";
-        const orderSt = statusBadge(data.progress_status, data.last_event_time, data.last_stage,
-                                    data.progress_assumed, data.progress_note, data.progress_minutes);
-        mainHead(`订单 ${esc(oid)}${orderSt ? " " + orderSt : ""}`,
+        mainHead(`订单 ${esc(oid)}`,
           `${items.length} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")} · 跨 ${new Set(items.map(i => i.date)).size} 个日期文件夹${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
         let html = normal.length ? normal.map(tlRow).join("") : '<div class="empty">没有抓拍</div>';
         if (suspect.length) html += suspectGroupHTML(suspect, data.plate, "suspect-order");
