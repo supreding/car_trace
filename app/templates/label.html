@@ -68,7 +68,7 @@
             border-radius: 7px; cursor: pointer; border-bottom: 1px solid rgba(51,65,85,.5); }
   .q-card:hover { background: var(--panel2); }
   .q-card.active { border-color: var(--blue); background: var(--blue-soft); }
-  .q-card img { width: 72px; height: 54px; object-fit: cover; border-radius: 5px; background: #070c16; }
+  .q-card img { width: 72px; height: 54px; object-fit: contain; border-radius: 5px; background: #070c16; }
   .q-card.order-only { grid-template-columns: 1fr; }
 
   /* 右侧视觉主区：同单胶片条 + 顶部50/50双图对比 + 底部全宽候选画廊 */
@@ -633,9 +633,9 @@ function renderQueue() {
         </div></div>`;
     }
     const cid = it.capture_id;
-    const img = `/api/crop/${cid}`;
+    const img = `/api/thumb/${cid}`;
     return `<div class="q-card ${active}" onclick="selectQueueItem(${i})">
-      <img src="${img}" onerror="this.onerror=null;this.src='/api/thumb/${cid}'" loading="lazy">
+      <img src="${img}" loading="lazy">
       <div style="min-width:0">
         <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.plate || `抓拍 #${cid}`)}</div>
         <div class="kbd">${esc(it.stage || "")} · ${esc(timeOnly(it.capture_time))}</div>
@@ -674,7 +674,7 @@ function renderOrderFilm(activeCid) {
   strip.innerHTML = `<span class="kbd" style="white-space:nowrap">同单 ${S.orderItems.length} 张：</span>` +
     S.orderItems.map(x => `
       <div class="film-item ${x.id === activeCid ? "active" : ""}" onclick="pickOrderFrame(${x.id})">
-        <img src="/api/crop/${x.id}" onerror="this.onerror=null;this.src='/api/thumb/${x.id}'" loading="lazy">
+        <img src="/api/thumb/${x.id}" loading="lazy">
         <span class="mark badge ${x.vehicle_id ? "blue" : "red"}">${x.vehicle_id ? "#" + x.vehicle_id : "拆出"}</span>
       </div>`).join("");
 }
@@ -718,8 +718,7 @@ async function loadCaptureWorkspace(captureId, keepCandId = 0) {
 }
 
 function stageImgUrl(x, forceFull = false) {
-  if (forceFull || $("reidFullImg")?.checked) return `/api/image/${x.id}`;
-  return x.vehicle_crop_path ? `/api/crop/${x.id}` : `/api/image/${x.id}`;
+  return `/api/image/${x.id}`;
 }
 function toggleImgMode() {
   if (S.cur && !S.boxMode) renderCurrentImg();
@@ -802,7 +801,7 @@ function renderCandidateGallery() {
   const relText = v => v === "same" ? "同车" : v === "different" ? "不同" : "不确定";
   $("candGrid").innerHTML = S.candidates.length ? S.candidates.map((x, idx) => `
     <div class="cand-card ${S.sel?.id === x.id ? "selected" : ""}" data-cid="${x.id}" onclick="pickCand(${x.id})">
-      <img src="${x.vehicle_crop_path ? `/api/crop/${x.id}` : `/api/thumb/${x.id}`}" loading="lazy">
+      <img src="/api/thumb/${x.id}" loading="lazy">
       <span class="cand-score">#${idx + 1} · ${Math.round(x.similarity * 100)}%</span>
       ${x.pair_relation ? `<span class="cand-rel ${x.pair_relation}">${relText(x.pair_relation)}</span>` : ""}
       <div style="padding:6px 8px">

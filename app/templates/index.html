@@ -190,10 +190,10 @@
     .side-item img {
       width: 86px;
       height: 60px;
-      object-fit: cover;
+      object-fit: contain;
       border-radius: 6px;
       border: 1px solid var(--line);
-      background: #f1f3f7;
+      background: #111827;
       flex: none
     }
 
@@ -307,10 +307,10 @@
     .tl-img img {
       width: 250px;
       height: 160px;
-      object-fit: cover;
+      object-fit: contain;
       border-radius: 8px;
       border: 1px solid var(--line);
-      background: #f1f3f7;
+      background: #111827;
       cursor: zoom-in
     }
 
@@ -746,16 +746,15 @@
     // 用在没有任何查询参数的路径上（需要 ? 开头）；parkQ() 的 & 形式只用于追加到已有查询串
     function parkQ2() {const q = parkQ(); return q ? "?" + q.slice(1) : "";}
 
-    function imgTag(x, w) { // 优先车辆裁剪，缺失回退原图
-      const ver = state.cropVer ? `?v=${state.cropVer}` : "";
-      const src = x.vehicle_crop_path ? `/api/crop/${x.id}${ver}` : `/api/thumb/${x.id}`;
-      return `<img src="${src}" loading="lazy" onerror="this.onerror=null;this.src='/api/thumb/${x.id}'" onclick="showModal('/api/image/${x.id}')" alt="">`;
+    function imgTag(x, w) { // 直接展示原图等比缩小版（不裁剪）
+      const src = `/api/thumb/${x.id}`;
+      return `<img src="${src}" loading="lazy" onclick="showModal('/api/image/${x.id}')" alt="">`;
     }
 
     /* ---------------- 左侧竖栏 ---------------- */
     function sideItemHTML(it) {
-      const thumb = state.tab === "vehicle" ? `/api/crop/${it.rep_id}` : `/api/crop/${it.rep_id || ""}`;
-      const img = `<img src="${thumb}" loading="lazy" onerror="this.onerror=null;this.src='/api/thumb/${it.rep_id}'" alt="">`;
+      const thumb = it.rep_id ? `/api/thumb/${it.rep_id}` : "";
+      const img = `<img src="${thumb}" loading="lazy" alt="">`;
       // 园区标签只在"全部园区"视图显示（选定了园区时本园区内无需区分）
       const parkTag = (multiPark && !state.park) ? `<span class="badge">${esc(it.park || "未标注园区")}</span>` : "";
       if (state.tab === "vehicle") {
