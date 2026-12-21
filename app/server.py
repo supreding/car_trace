@@ -115,6 +115,27 @@ def park_where(value: str, column: str = "park") -> tuple[str, list]:
     return f"coalesce({column},'')=?", [value]
 
 
+def date_where(column: str = "date") -> tuple[list[str], list]:
+    """从查询参数提取 date（单日）或 date_from/date_to（闭区间）SQL 条件。"""
+    date = request.args.get("date", "").strip()
+    date_from = request.args.get("date_from", "").strip()
+    date_to = request.args.get("date_to", "").strip()
+    if date_from and date_to and date_from > date_to:
+        date_from, date_to = date_to, date_from
+    clauses: list[str] = []
+    params: list = []
+    if date:
+        clauses.append(f"{column}=?")
+        params.append(date)
+    if date_from:
+        clauses.append(f"{column}>=?")
+        params.append(date_from)
+    if date_to:
+        clauses.append(f"{column}<=?")
+        params.append(date_to)
+    return clauses, params
+
+
 # 共用大门去重的隔离园区（重复抓拍隔离-<原园区>）：判重落败的照片只进不出，
 # 不属于任何真实园区。园区清单、跨园区统计、订单归属判定一律排除（按 id
 # 取详情/裁剪图的查询不受影响，隔离照片仅不可见不失效）。
@@ -1183,15 +1204,14 @@ def orders():
     rep_id 是该订单的一张已裁剪抓拍（优先），供列表缩略图使用；
     order_time / plate 是订单级汇总（大致发生时间 + 唯一车牌号）。
     """
-    date = request.args.get("date", "").strip()
     stage = request.args.get("stage", "").strip()
     search = request.args.get("q", "").strip()
     park = park_param()
     limit = min(1000, positive_int(request.args.get("limit", "200"), 200))
     where, parameters = ["1=1", QUARANTINE_EXCLUDE_C], []
-    if date:
-        where.append("c.date=?")
-        parameters.append(date)
+    date_clauses, date_params = date_where("c.date")
+    where.extend(date_clauses)
+    parameters.extend(date_params)
     if stage:
         where.append("c.id IN (SELECT id FROM captures WHERE stage=?)")
         parameters.append(stage)
@@ -1305,7 +1325,6 @@ def search():
     start_hour = request.args.get("start_hour", "").strip()
     end_hour = request.args.get("end_hour", "").strip()
     order_id = request.args.get("order_id", "").strip()
-    date = request.args.get("date", "").strip()
     park = park_param()
     limit = min(2000, positive_int(request.args.get("limit", "500"), 500))
     # 隔离园区照片（共用大门去重落败副本）不参与检索
@@ -1326,9 +1345,9 @@ def search():
     if order_id:
         where.append("order_id LIKE ?")
         parameters.append(f"%{order_id}%")
-    if date:
-        where.append("date=?")
-        parameters.append(date)
+    date_clauses, date_params = date_where("date")
+    where.extend(date_clauses)
+    parameters.extend(date_params)
     park_clause, park_params = park_where(park)
     if park_clause:
         where.append(park_clause)
@@ -1379,16 +1398,15 @@ def facets():
 @app.route("/api/captures")
 def captures():
     """按日期/阶段/订单浏览原始抓拍，便于检查分类和识别质量。"""
-    date = request.args.get("date", "").strip()
     stage = request.args.get("stage", "").strip()
     order_id = request.args.get("order_id", "").strip()
     park = park_param()
     limit = min(500, positive_int(request.args.get("limit", "200"), 200))
     offset = positive_int(request.args.get("offset", "0"))
     where, parameters = ["1=1", QUARANTINE_EXCLUDE], []
-    if date:
-        where.append("date=?")
-        parameters.append(date)
+    date_clauses, date_params = date_where("date")
+    where.extend(date_clauses)
+    parameters.extend(date_params)
     if stage:
         where.append("stage=?")
         parameters.append(stage)
@@ -1415,14 +1433,9 @@ def vehicles():
     vehicle_id 聚类按园区隔离，因此每辆车只属于一个园区；可选 park 参数
     用于只看某个园区。
     """
-    date = request.args.get("date", "").strip()
     stage = request.args.get("stage", "").strip()
     park = park_param()
-    where = []
-    parameters: list[object] = []
-    if date:
-        where.append("date=?")
-        parameters.append(date)
+    where, parameters = date_where("date")
     if stage:
         where.append("stage=?")
         parameters.append(stage)
@@ -1521,7 +1534,6 @@ def annotate_order_plates(items: list[dict], db: sqlite3.Connection) -> list[dic
 @app.route("/api/track")
 def track():
     vehicle_id = positive_int(request.args.get("vid", ""))
-    date = request.args.get("date", "").strip()
     plate = normalize_plate(request.args.get("plate", ""))
     park = park_param()
     with closing(get_db()) as db:
@@ -1541,9 +1553,9 @@ def track():
                      "OR coalesce(lpr_plate,'')!='' "
                      "OR coalesce(osd_plate,'')!='')"]
             parameters: list[object] = []
-            if date:
-                where.append("date=?")
-                parameters.append(date)
+            date_clauses, date_params = date_where("date")
+            where.extend(date_clauses)
+            parameters.extend(date_params)
             park_clause, park_params = park_where(park)
             if park_clause:
                 where.append(park_clause)
@@ -2161,7 +2173,6 @@ def annotation_stats():
 
 @app.route("/api/annotations/queue")
 def annotation_queue():
-    date = request.args.get("date", "").strip()
     stage = request.args.get("stage", "").strip()
     state = request.args.get("state", "unlabeled").strip()
     park = park_param()
@@ -2169,9 +2180,9 @@ def annotation_queue():
     where = ["coalesce(c.capture_status,'vehicle')!='no_vehicle'",
              QUARANTINE_EXCLUDE_C]
     parameters: list[object] = []
-    if date:
-        where.append("c.date=?")
-        parameters.append(date)
+    date_clauses, date_params = date_where("c.date")
+    where.extend(date_clauses)
+    parameters.extend(date_params)
     if stage:
         where.append("c.stage=?")
         parameters.append(stage)

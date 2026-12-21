@@ -152,8 +152,46 @@
       font-weight: 600
     }
 
-    .side-date {
-      width: 130px
+    .date-range {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 0 6px;
+      height: 36px;
+    }
+
+    .date-range input[type="date"] {
+      border: none;
+      outline: none;
+      background: transparent;
+      font-size: 13px;
+      color: var(--ink);
+      padding: 2px 0;
+      width: 126px;
+      height: 32px;
+    }
+
+    .date-range .sep {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .date-range .date-clear {
+      border: none;
+      background: var(--panel);
+      color: var(--muted);
+      border-radius: 5px;
+      padding: 3px 7px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .date-range .date-clear:hover {
+      background: var(--blue-soft);
+      color: var(--blue);
     }
 
     .layout {
@@ -696,9 +734,12 @@
     <select id="parkSel" title="园区筛选：车辆轨迹按园区隔离，不会跨园区追踪"></select>
     <input type="text" id="plateInput" placeholder="车牌搜索，如 KDV691">
     <input type="text" id="orderInput" placeholder="订单号搜索">
-    <select id="dateSel" class="side-date">
-      <option value="">全部日期</option>
-    </select>
+    <div class="date-range" title="日期区间筛选（支持只选开始/结束日期或选择起止区间，留空=全部日期）">
+      <input type="date" id="dateFrom" aria-label="开始日期">
+      <span class="sep">至</span>
+      <input type="date" id="dateTo" aria-label="结束日期">
+      <button type="button" id="dateClear" class="date-clear" onclick="clearDateRange()" title="清空日期，查看全部">全部</button>
+    </div>
     <button class="go" onclick="doSearch()">搜索</button>
   </div>
 
@@ -739,12 +780,24 @@
     const COLOR_CN = {yellow: "黄色", orange: "橙色", green: "绿色", gray: "灰色", red: "红色", blue: "蓝色", white: "白色", golden: "金色", brown: "棕色", black: "黑色"};
     const TYPE_CN = {sedan: "轿车", suv: "SUV", van: "厢式车", hatchback: "两厢车", mpv: "MPV", pickup: "皮卡", bus: "客车", truck: "货车", estate: "旅行车"};
 
-    const state = {tab: "vehicle", date: "", park: "", items: [], active: null};
+    const state = {tab: "vehicle", dateFrom: "", dateTo: "", park: "", items: [], active: null};
     let multiPark = false; // 系统内是否多于一个园区（决定是否显示园区标签）
 
     function parkQ() {return state.park ? `&park=${encodeURIComponent(state.park)}` : "";}
     // 用在没有任何查询参数的路径上（需要 ? 开头）；parkQ() 的 & 形式只用于追加到已有查询串
     function parkQ2() {const q = parkQ(); return q ? "?" + q.slice(1) : "";}
+    function dateQ() {
+      let q = "";
+      if (state.dateFrom) q += `&date_from=${encodeURIComponent(state.dateFrom)}`;
+      if (state.dateTo) q += `&date_to=${encodeURIComponent(state.dateTo)}`;
+      return q;
+    }
+    function dateRangeLabel() {
+      if (state.dateFrom && state.dateTo) return state.dateFrom === state.dateTo ? state.dateFrom : `${state.dateFrom} 至 ${state.dateTo}`;
+      if (state.dateFrom) return `${state.dateFrom} 起`;
+      if (state.dateTo) return `截至 ${state.dateTo}`;
+      return "";
+    }
 
     function imgTag(x, w) { // 直接展示原图等比缩小版（不裁剪）
       const src = `/api/thumb/${x.id}`;
@@ -778,7 +831,7 @@
     async function loadSidebar() {
       const side = $("sidebar");
       try {
-        const q = `${state.date ? `&date=${encodeURIComponent(state.date)}` : ""}${parkQ()}`;
+        const q = `${dateQ()}${parkQ()}`;
         if (state.tab === "vehicle") {
           state.items = await api(`/api/vehicles?limit=500${q}`);
         } else {
@@ -1261,13 +1314,18 @@
     async function doSearch() {
       const plate = $("plateInput").value.trim();
       const order = $("orderInput").value.trim();
-      if (!plate && !order) {toast("请输入车牌或订单号"); return }
+      if (!plate && !order) {
+        await loadSidebar();
+        if (state.items.length) await selectItem(state.items[0]);
+        else $("main").innerHTML = '<div class="empty">所选日期区间内没有数据</div>';
+        return;
+      }
       if (order) {
         // 订单号搜索：过滤左侧列表；完整单号直接打开对应轨迹。
         // 注意不能调用 switchTab：它会在异步重载列表后自动选中第一项，
         // 把刚打开的搜索结果覆盖掉（竞态）。
         setTabUI("order");
-        state.items = await api(`/api/orders?q=${encodeURIComponent(order)}&limit=500${parkQ()}`);
+        state.items = await api(`/api/orders?q=${encodeURIComponent(order)}&limit=500${dateQ()}${parkQ()}`);
         renderSidebarWithItems();
         const exact = state.items.find(x => x.order_id === order);
         if (exact) {await selectItem(exact)}
@@ -1282,8 +1340,9 @@
       }
       if (plate) {
         state.reload = () => {$("plateInput").value = plate; doSearch();};
-        const rows = await api(`/api/track?plate=${encodeURIComponent(plate)}${state.date ? `&date=${state.date}` : ""}${parkQ()}`);
-        mainHead(`车牌「${esc(plate)}」`, `命中 ${rows.length} 张（含摄像头OSD参考值）${multiPark ? " · 同牌车跨园区时身份独立，可按园区筛选" : ""}`);
+        const rows = await api(`/api/track?plate=${encodeURIComponent(plate)}${dateQ()}${parkQ()}`);
+        const dLabel = dateRangeLabel();
+        mainHead(`车牌「${esc(plate)}」`, `${dLabel ? dLabel + " · " : ""}命中 ${rows.length} 张（含摄像头OSD参考值）${multiPark ? " · 同牌车跨园区时身份独立，可按园区筛选" : ""}`);
         $("tl").innerHTML = rows.length ? rows.map(tlRow).join("") : '<div class="empty">没有命中的抓拍</div>';
         // 高亮命中的车辆
         const vids = [...new Set(rows.map(r => r.vehicle_id).filter(Boolean))];
@@ -1331,6 +1390,51 @@
       if (state.items.length) await selectItem(state.items[0]);
     }
 
+    function applyDateBounds(dates) {
+      const ds = (dates || []).map(d => d.date).filter(Boolean).sort();
+      const minD = ds.length ? ds[0] : "";
+      const maxD = ds.length ? ds[ds.length - 1] : "";
+      for (const id of ["dateFrom", "dateTo"]) {
+        const el = $(id);
+        if (minD) el.min = minD; else el.removeAttribute("min");
+        if (maxD) el.max = maxD; else el.removeAttribute("max");
+      }
+    }
+
+    async function onDateRangeChange() {
+      let from = $("dateFrom").value.trim();
+      let to = $("dateTo").value.trim();
+      if (from && to && from > to) {
+        [from, to] = [to, from];
+        $("dateFrom").value = from;
+        $("dateTo").value = to;
+      }
+      state.dateFrom = from;
+      state.dateTo = to;
+      await loadSidebar();
+      if ($("plateInput").value.trim()) {
+        await doSearch();
+      } else if (state.items.length) {
+        await selectItem(state.items[0]);
+      } else {
+        $("main").innerHTML = '<div class="empty">所选日期区间内没有数据</div>';
+      }
+    }
+
+    async function clearDateRange() {
+      if (!state.dateFrom && !state.dateTo && !$("dateFrom").value && !$("dateTo").value) return;
+      $("dateFrom").value = "";
+      $("dateTo").value = "";
+      state.dateFrom = "";
+      state.dateTo = "";
+      await loadSidebar();
+      if ($("plateInput").value.trim()) {
+        await doSearch();
+      } else if (state.items.length) {
+        await selectItem(state.items[0]);
+      }
+    }
+
     (async function init() {
       try {
         const [stats, dates, parks] = await Promise.all([
@@ -1343,8 +1447,9 @@
         $("parkSel").innerHTML = `<option value="">全部园区</option>` + parks.map(p =>
           `<option value="${esc(p.park)}"${state.park === p.park ? " selected" : ""}>${esc(p.park || "未标注园区")}（${p.captures}）</option>`).join("");
         $("parkSel").onchange = e => {state.park = e.target.value; onParkChange()};
-        $("dateSel").innerHTML = `<option value="">全部日期</option>` + dates.map(d => `<option value="${esc(d.date)}">${esc(d.date)}（${d.count}）</option>`).join("");
-        $("dateSel").onchange = e => {state.date = e.target.value; loadSidebar()};
+        applyDateBounds(dates);
+        $("dateFrom").onchange = onDateRangeChange;
+        $("dateTo").onchange = onDateRangeChange;
         await loadSidebar();
         // 默认选中第一辆车
         if (state.items.length) await selectItem(state.items[0]);
@@ -1361,9 +1466,12 @@
           ["抓拍", stats.total], ["订单", stats.orders], ["车辆", stats.vehicles],
           ["已裁剪", stats.cropped], ["无车", stats.no_vehicle], ["多目标", stats.multi_vehicle],
         ].map(([k, v]) => `<span class="chip"><b>${v}</b> ${k}</span>`).join("");
-        $("dateSel").innerHTML = `<option value="">全部日期</option>` + dates.map(d => `<option value="${esc(d.date)}">${esc(d.date)}（${d.count}）</option>`).join("");
+        applyDateBounds(dates);
       } catch (e) {toast(e.message)}
-      state.date = "";
+      $("dateFrom").value = "";
+      $("dateTo").value = "";
+      state.dateFrom = "";
+      state.dateTo = "";
       $("main").innerHTML = '<div class="empty">从左侧选择一辆车或一个订单，查看按时间排列的完整轨迹</div>';
       await loadSidebar();
       if (state.items.length) await selectItem(state.items[0]);

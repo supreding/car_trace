@@ -1043,6 +1043,31 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         server.attach_capture_statuses(solo_qc)
         self.assertEqual(solo_qc[0]["progress_status"], "等待入磅")
 
+    def test_internal_date_range_filtering(self):
+        """内部接口 /api/orders、/api/vehicles、/api/search 支持 date_from/date_to 闭区间查询（含倒序自动交换）。"""
+        client = server.app.test_client()
+        dates_res = client.get("/api/dates").get_json()
+        if len(dates_res) < 2:
+            return
+        ds = sorted(d["date"] for d in dates_res if d.get("date"))
+        d1, d2 = ds[0], ds[min(2, len(ds) - 1)]
+        # 正序区间查询 /api/orders
+        orders = client.get(f"/api/orders?date_from={d1}&date_to={d2}&limit=500").get_json()
+        self.assertTrue(len(orders) > 0)
+        for o in orders:
+            odates = [x for x in (o.get("dates") or "").split(",") if x]
+            self.assertTrue(all(d1 <= d <= d2 for d in odates), f"订单日期越界: {odates} not in [{d1},{d2}]")
+        # 倒序自动交换应返回同等结果数
+        orders_rev = client.get(f"/api/orders?date_from={d2}&date_to={d1}&limit=500").get_json()
+        self.assertEqual(len(orders), len(orders_rev))
+        # /api/search 区间查询
+        caps = client.get(f"/api/search?date_from={d1}&date_to={d2}&limit=200").get_json()
+        self.assertTrue(len(caps) > 0)
+        self.assertTrue(all(d1 <= c["date"] <= d2 for c in caps))
+        # /api/vehicles 区间查询
+        vehs = client.get(f"/api/vehicles?date_from={d1}&date_to={d2}&limit=200").get_json()
+        self.assertTrue(len(vehs) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()
