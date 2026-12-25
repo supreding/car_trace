@@ -163,6 +163,64 @@
       height: 36px;
     }
 
+    .conf-filter {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 0 10px;
+      height: 36px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .conf-filter input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      padding: 0;
+      cursor: pointer;
+      accent-color: var(--blue);
+    }
+
+    .conf-filter input[type="number"] {
+      width: 52px;
+      padding: 2px 6px;
+      font-size: 13px;
+      text-align: center;
+      height: 26px;
+    }
+
+    .conf-filter.off {
+      color: var(--muted);
+      background: var(--panel);
+    }
+
+    .conf-filter.off input[type="number"] {
+      opacity: .55;
+    }
+
+    .conf-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .conf-banner b {
+      color: var(--text);
+    }
+
     .date-range input[type="date"] {
       border: none;
       outline: none;
@@ -740,6 +798,12 @@
       <input type="date" id="dateTo" aria-label="结束日期">
       <button type="button" id="dateClear" class="date-clear" onclick="clearDateRange()" title="清空日期，查看全部">全部</button>
     </div>
+    <label class="conf-filter" id="confFilterWrap" title="按综合归属可信度（结合车牌、过磅/质检权威环节、方向时序、检测置信度与外观相似度）过滤低可信或无关抓拍；人脸照始终保留，其他未检测到车辆照片自动隐藏">
+      <input type="checkbox" id="confEnabled" checked>
+      <span>综合可信度 ≥</span>
+      <input type="number" id="confMin" min="0" max="100" step="5" value="70" aria-label="最低综合可信度百分比">
+      <span>%</span>
+    </label>
     <button class="go" onclick="doSearch()">搜索</button>
   </div>
 
@@ -780,8 +844,62 @@
     const COLOR_CN = {yellow: "黄色", orange: "橙色", green: "绿色", gray: "灰色", red: "红色", blue: "蓝色", white: "白色", golden: "金色", brown: "棕色", black: "黑色"};
     const TYPE_CN = {sedan: "轿车", suv: "SUV", van: "厢式车", hatchback: "两厢车", mpv: "MPV", pickup: "皮卡", bus: "客车", truck: "货车", estate: "旅行车"};
 
-    const state = {tab: "vehicle", dateFrom: "", dateTo: "", park: "", items: [], active: null};
+    const state = {
+      tab: "vehicle", dateFrom: "", dateTo: "", park: "", items: [], active: null,
+      confEnabled: true, confMin: 70, lastView: null
+    };
     let multiPark = false; // 系统内是否多于一个园区（决定是否显示园区标签）
+
+    function applyConfFilter(rows) {
+      if (!state.confEnabled) return {shown: rows, hidden: 0};
+      const threshold = Math.max(0, Math.min(100, Number(state.confMin) || 0)) / 100;
+      const shown = [];
+      let hidden = 0;
+      for (const x of rows) {
+        // 仅保留人脸照；其他未检测到车辆的照片直接隐藏
+        if (x.match_confidence_exempt || x.stage === "人脸") {
+          shown.push(x);
+          continue;
+        }
+        if (x.capture_status === "no_vehicle") {
+          hidden++;
+          continue;
+        }
+        const score = x.match_confidence != null
+          ? Number(x.match_confidence)
+          : (x.vehicle_det_score != null ? Number(x.vehicle_det_score) : 0);
+        if (score + 1e-9 >= threshold) shown.push(x);
+        else hidden++;
+      }
+      return {shown, hidden};
+    }
+
+    function confBannerHTML(hidden) {
+      if (!hidden) return "";
+      return `<div class="conf-banner"><span>已按「综合可信度 ≥ ${esc(state.confMin)}%」隐藏 <b>${hidden}</b> 张低可信/无关或无车抓拍（人脸照始终保留）</span><button type="button" class="rowbtn" onclick="disableConfFilter()">显示全部</button></div>`;
+    }
+
+    function syncConfUI() {
+      const wrap = $("confFilterWrap");
+      if (wrap) wrap.classList.toggle("off", !state.confEnabled);
+    }
+
+    function disableConfFilter() {
+      state.confEnabled = false;
+      $("confEnabled").checked = false;
+      syncConfUI();
+      if (state.lastView) state.lastView();
+    }
+
+    function onConfFilterChange() {
+      state.confEnabled = $("confEnabled").checked;
+      let v = parseInt($("confMin").value, 10);
+      if (Number.isNaN(v)) v = 70;
+      v = Math.max(0, Math.min(100, v));
+      state.confMin = v;
+      syncConfUI();
+      if (state.lastView) state.lastView();
+    }
 
     function parkQ() {return state.park ? `&park=${encodeURIComponent(state.park)}` : "";}
     // 用在没有任何查询参数的路径上（需要 ? 开头）；parkQ() 的 & 形式只用于追加到已有查询串
@@ -860,7 +978,12 @@
         // 拍摄时刻的车辆进度状态（按本单截至该张照片的事件推导），排最前
         statusBadge(x.progress_status, null, null, x.progress_assumed, x.progress_note, x.progress_minutes),
         x.stage ? `<span class="badge ${stageColor[x.stage] || ""}">${esc(x.stage)}</span>` : "",
-        x.capture_status === "no_vehicle" ? '<span class="badge red">未检测到车辆</span>' : "",
+        x.match_confidence != null && x.stage !== "人脸" ? (x.match_confidence < 0.7
+          ? `<span class="badge red" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%（低）</span>`
+          : (x.match_confidence >= 0.85
+            ? `<span class="badge green" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`
+            : `<span class="badge blue" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`)) : "",
+        x.capture_status === "no_vehicle" && x.stage !== "人脸" ? '<span class="badge red">未检测到车辆</span>' : "",
         x.detection_count > 1 ? `<span class="badge amber">多目标 ${x.detection_count}</span>` : "",
         x.extra_vehicles > 0 ? `<span class="badge purple">同帧另有 ${x.extra_vehicles} 辆车</span>` : "",
         x.vehicle_det_score != null ? (x.vehicle_det_score < 0.8
@@ -888,7 +1011,7 @@
         <span>阶段/摄像头</span><b>${esc(x.camera_key || "—")}</b>
         <span>车牌(OSD参考)</span><b>${esc(x.osd_plate || "—")}</b>
         <span>抓拍编号</span><b>#${x.id} · 画质 ${x.quality_score ?? "—"}</b>
-        <span>状态</span><b>${esc(x.capture_status === "no_vehicle" ? "未检测到车辆" : (x.status_reason || "正常"))}</b>
+        <span>状态</span><b>${esc(x.stage === "人脸" ? (x.status_reason || "人脸抓拍，非车辆图片") : (x.capture_status === "no_vehicle" ? "未检测到车辆" : (x.status_reason || "正常")))}</b>
       </div></div>
   </div><div class="inst-panel" id="inst-${x.id}" style="display:none"></div><div id="rev-${x.id}" style="display:none"></div><div id="mv-${x.id}" style="display:none"></div><div id="bx-${x.id}" style="display:none"></div></div>`;
     }
@@ -1278,10 +1401,15 @@
       try {
         const rows = await api(`/api/track?vid=${vid}`);
         const it = state.active || {};
-        mainHead(`车辆 #${vid}`,
-          `${rows.length} 张 · ${esc(it.plate || "无车牌")} · 订单 ${esc(it.order_ids || it.order_id || "—")}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
-          null, `<button onclick="setAllGroups(true)">展开全部</button><button onclick="setAllGroups(false)">收起全部</button>`);
-        $("tl").innerHTML = rows.length ? groupedTimelineHTML(rows) : '<div class="empty">没有抓拍</div>';
+        const render = () => {
+          const {shown, hidden} = applyConfFilter(rows);
+          mainHead(`车辆 #${vid}`,
+            `${shown.length}${hidden ? `/${rows.length}` : ""} 张 · ${esc(it.plate || "无车牌")} · 订单 ${esc(it.order_ids || it.order_id || "—")}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
+            null, `<button onclick="setAllGroups(true)">展开全部</button><button onclick="setAllGroups(false)">收起全部</button>`);
+          $("tl").innerHTML = confBannerHTML(hidden) + (shown.length ? groupedTimelineHTML(shown) : `<div class="empty">${hidden ? "当前阈值下没有达标抓拍，可调低综合可信度或点击上方「显示全部」" : "没有抓拍"}</div>`);
+        };
+        state.lastView = render;
+        render();
       } catch (e) {toast(e.message)}
     }
 
@@ -1290,15 +1418,22 @@
       try {
         const data = await api(`/api/order/${encodeURIComponent(oid)}${parkQ2()}`);
         const items = data.items || [];
-        const suspect = items.filter(x => x.suspect);
-        const normal = items.filter(x => !x.suspect);
         const parkLabel = data.park || items[0]?.park || "";
-        mainHead(`订单 ${esc(oid)}`,
-          `${items.length} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")}${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
-        let html = normal.length ? normal.map(tlRow).join("") : '<div class="empty">没有抓拍</div>';
-        if (suspect.length) html += suspectGroupHTML(suspect, data.plate, "suspect-order");
-        $("tl").innerHTML = html;
+        const render = () => {
+          const {shown, hidden} = applyConfFilter(items);
+          const suspect = shown.filter(x => x.suspect);
+          const normal = shown.filter(x => !x.suspect);
+          mainHead(`订单 ${esc(oid)}`,
+            `${shown.length}${hidden ? `/${items.length}` : ""} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")}${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}${suspect.length ? ` · 可疑 ${suspect.length}` : ""}`, data.attributes);
+          let html = confBannerHTML(hidden);
+          html += normal.length ? normal.map(tlRow).join("") : (suspect.length ? "" : `<div class="empty">${hidden ? "当前阈值下没有达标抓拍，可调低综合可信度或点击上方「显示全部」" : "没有抓拍"}</div>`);
+          if (suspect.length) html += suspectGroupHTML(suspect, data.plate, "suspect-order");
+          $("tl").innerHTML = html;
+        };
+        state.lastView = render;
+        render();
       } catch (e) {
+        state.lastView = null;
         $("main").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
         toast(e.message);
       }
@@ -1338,8 +1473,13 @@
         state.reload = () => {$("plateInput").value = plate; doSearch();};
         const rows = await api(`/api/track?plate=${encodeURIComponent(plate)}${dateQ()}${parkQ()}`);
         const dLabel = dateRangeLabel();
-        mainHead(`车牌「${esc(plate)}」`, `${dLabel ? dLabel + " · " : ""}命中 ${rows.length} 张（含摄像头OSD参考值）${multiPark ? " · 同牌车跨园区时身份独立，可按园区筛选" : ""}`);
-        $("tl").innerHTML = rows.length ? rows.map(tlRow).join("") : '<div class="empty">没有命中的抓拍</div>';
+        const render = () => {
+          const {shown, hidden} = applyConfFilter(rows);
+          mainHead(`车牌「${esc(plate)}」`, `${dLabel ? dLabel + " · " : ""}命中 ${shown.length}${hidden ? `/${rows.length}` : ""} 张（含摄像头OSD参考值）${multiPark ? " · 同牌车跨园区时身份独立，可按园区筛选" : ""}`);
+          $("tl").innerHTML = confBannerHTML(hidden) + (shown.length ? shown.map(tlRow).join("") : `<div class="empty">${hidden ? "当前阈值下没有达标抓拍，可调低综合可信度或点击上方「显示全部」" : "没有命中的抓拍"}</div>`);
+        };
+        state.lastView = render;
+        render();
         // 高亮命中的车辆
         const vids = [...new Set(rows.map(r => r.vehicle_id).filter(Boolean))];
         if (vids.length === 1 && state.tab === "vehicle") markActive("v" + vids[0]);
@@ -1358,11 +1498,18 @@
       try {
         const data = await api(`/api/track_by_img?id=${id}`);
         const items = (data.items || []).filter(x => x.id !== id);
-        mainHead(`查询该车其他出现地点（抓拍 #${id}）`, `${data.method} · ${items.length} 个候选`);
-        $("tl").innerHTML = items.length ? items.map(x => {
-          const row = tlRow(x);
-          return row.replace('<div class="tl-time">', `<div class="tl-time"><span class="badge green">${Math.round((x.similarity || 0) * 100)}%</span><br>`);
-        }).join("") : '<div class="empty">没有相似候选（或被车型冲突过滤）</div>';
+        const render = () => {
+          const {shown, hidden} = applyConfFilter(items);
+          mainHead(`查询该车其他出现地点（抓拍 #${id}）`, `${data.method} · ${shown.length}${hidden ? `/${items.length}` : ""} 个候选`);
+          $("tl").innerHTML = confBannerHTML(hidden) + (shown.length ? shown.map(x => {
+            const row = tlRow(x);
+            return x.similarity != null
+              ? row.replace('<div class="tl-time">', `<div class="tl-time"><span class="badge green">${Math.round((x.similarity || 0) * 100)}%</span><br>`)
+              : row;
+          }).join("") : `<div class="empty">${hidden ? "当前阈值下没有达标候选，可调低综合可信度或点击上方「显示全部」" : "没有相似候选（或被车型冲突过滤）"}</div>`);
+        };
+        state.lastView = render;
+        render();
       } catch (e) {toast(e.message)}
     }
 
@@ -1372,6 +1519,16 @@
     // 回车搜索：直接绑定，不等待接口初始化，避免初始化期间按回车无效。
     $("plateInput").addEventListener("keydown", e => {if (e.key === "Enter") doSearch()});
     $("orderInput").addEventListener("keydown", e => {if (e.key === "Enter") doSearch()});
+    $("confEnabled").addEventListener("change", onConfFilterChange);
+    $("confMin").addEventListener("input", onConfFilterChange);
+    $("confMin").addEventListener("change", () => {
+      let v = parseInt($("confMin").value, 10);
+      if (Number.isNaN(v)) v = 70;
+      v = Math.max(0, Math.min(100, v));
+      $("confMin").value = v;
+      onConfFilterChange();
+    });
+    syncConfUI();
     function setTabUI(tab) {
       state.tab = tab;
       $("tabVehicle").classList.toggle("active", tab === "vehicle");

@@ -685,10 +685,12 @@ DEFAULT_PROGRESS_TH = {
     "silence_tail_min": PROGRESS_SILENCE_TAIL_ENV or PROGRESS_SILENCE_TAIL_FALLBACK,
 }
 
-# 事件流取数条件：有 OCR 时间且归属真实订单；检出车辆，或权威地磅/质检环节（入磅/出磅/质检
-# 即使俯拍或室内质检室未检出车框仍属权威事件），或虽检测漏检但黑底 OSD 已实锤车牌+机位的抓拍
+# 事件流取数条件：有 OCR 时间且归属真实订单；排除人脸快照（司机身份照不参与车辆进度）；
+# 检出车辆，或权威地磅/质检环节（入磅/出磅/质检即使俯拍或室内质检室未检出车框仍属权威事件），
+# 或虽检测漏检但黑底 OSD 已实锤车牌+机位的抓拍
 PROGRESS_EVENT_WHERE = (
     "capture_time!='' "
+    "AND coalesce(stage,'')!='人脸' "
     "AND (coalesce(capture_status,'vehicle')!='no_vehicle' "
     "     OR stage IN ('入磅', '出磅', '质检') "
     "     OR (stage='抓拍' AND coalesce(osd_plate,'')!='' AND coalesce(osd_camera,'')!='')) "
@@ -813,6 +815,8 @@ def compute_progress_status(events, now=None, th=None):
     parsed = []
     for event in events:
         time_text, stage = event[0], event[1]
+        if stage == "人脸":
+            continue
         direction = event[2] if len(event) > 2 else ""
         try:
             parsed.append((datetime.strptime(time_text, "%Y-%m-%d %H:%M:%S"), stage, direction))
@@ -859,6 +863,10 @@ def compute_capture_statuses(captures, th=None):
     for i in order:
         capture = captures[i]
         stage = capture.get("stage") or ""
+        # 人脸抓拍（司机身份快照）不参与车辆进度状态推导，也不更新订单事件锚点
+        if stage == "人脸":
+            states[i] = {"progress_status": "", "progress_assumed": False, "progress_note": ""}
+            continue
         osd_cam = capture.get("osd_camera") or ""
         cam_key = capture.get("camera_key") or ""
         # 人工方向修正优先于 OSD 设备名（CK* / 仓库抓拍映射为 unload）
@@ -995,6 +1003,9 @@ def attach_capture_statuses(items, th_getter=None):
                 item.update(info)
     for item in loose_items:
         stage = item.get("stage") or ""
+        if stage == "人脸":
+            item.update({"progress_status": "", "progress_assumed": False, "progress_note": ""})
+            continue
         if stage == "入磅":
             item.update({"progress_status": PROGRESS_WEIGHING,
                          "progress_assumed": False, "progress_note": ""})
@@ -1055,6 +1066,7 @@ def fetch_progress_events(db, order_ids):
             WHERE c.capture_time!=''
               AND c.order_id!='' AND c.order_id!='未关联图片'
               AND c.order_id IN ({placeholders})
+              AND coalesce(nullif(ca.corrected_stage,''), c.stage)!='人脸'
               AND (coalesce(c.capture_status,'vehicle')!='no_vehicle'
                    OR coalesce(nullif(ca.corrected_stage,''), c.stage) IN ('入磅', '出磅', '质检')
                    OR coalesce(ca.corrected_direction,'')!=''
@@ -1137,6 +1149,12 @@ def _enrich_items_with_annotations_and_status(db, items: list[dict]) -> tuple[di
             item["_dir_override"] = dir_ov
     attach_capture_statuses(items, lambda p: flow_thresholds(db, p))
     for item in items:
+        if item.get("stage") == "人脸":
+            item["progress_status"] = ""
+            item["progress_assumed"] = False
+            item["progress_note"] = ""
+            item["progress_source"] = "auto"
+            continue
         corr = corrections.get(item["id"]) or {}
         if "status" in corr:
             item["progress_status"] = corr["status"]
@@ -1144,7 +1162,369 @@ def _enrich_items_with_annotations_and_status(db, items: list[dict]) -> tuple[di
             item["progress_assumed"] = False
         else:
             item.setdefault("progress_source", "auto")
+    attach_match_confidence(items, db, corrections=corrections)
     return corrections, dev_reg
+
+
+def _parse_ts_opt(ts: str):
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _build_order_confidence_contexts(
+    db: sqlite3.Connection | None,
+    items: list[dict],
+) -> tuple[dict[tuple[str, str], dict], dict[int, np.ndarray]]:
+    """批量构建各订单的主车共识、核心时段与 ReID 锚点，供综合归属可信度评分使用。"""
+    order_keys: set[tuple[str, str]] = set()
+    for it in items:
+        oid = it.get("order_id") or ""
+        if oid and oid != "未关联图片":
+            order_keys.add((it.get("park") or "", oid))
+    if not order_keys:
+        return {}, {}
+
+    rows_by_key: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    attr_by_key: dict[tuple[str, str], dict] = {}
+    emb_by_id: dict[int, np.ndarray] = {}
+
+    if db is not None:
+        oids = sorted({oid for _, oid in order_keys})
+        ph = ",".join("?" * len(oids))
+        for ar in db.execute(
+            f"""SELECT coalesce(park,'') AS park, order_id,
+                       coalesce(vehicle_color,'') AS vehicle_color,
+                       coalesce(vehicle_color_conf, 0) AS vehicle_color_conf,
+                       coalesce(vehicle_type,'') AS vehicle_type,
+                       coalesce(vehicle_type_conf, 0) AS vehicle_type_conf
+                FROM order_attributes WHERE order_id IN ({ph})""",
+            oids,
+        ).fetchall():
+            k = (ar["park"], ar["order_id"])
+            if k in order_keys:
+                attr_by_key[k] = dict(ar)
+        for r in db.execute(
+            f"""SELECT id, coalesce(park,'') AS park, order_id, stage, capture_time,
+                       coalesce(capture_status,'vehicle') AS capture_status,
+                       coalesce(plate_final,'') AS plate_final,
+                       coalesce(lpr_plate,'') AS lpr_plate,
+                       coalesce(osd_plate,'') AS osd_plate,
+                       coalesce(osd_camera,'') AS osd_camera,
+                       coalesce(camera_key,'') AS camera_key,
+                       coalesce(vehicle_type,'') AS vehicle_type,
+                       coalesce(vehicle_color,'') AS vehicle_color,
+                       vehicle_color_conf, reid_embedding
+                FROM captures
+                WHERE order_id IN ({ph}) AND {QUARANTINE_EXCLUDE}""",
+            oids,
+        ).fetchall():
+            k = (r["park"], r["order_id"])
+            if k not in order_keys:
+                continue
+            d = dict(r)
+            if r["reid_embedding"]:
+                emb_by_id[int(r["id"])] = blob_to_feature(r["reid_embedding"])
+            rows_by_key[k].append(d)
+    else:
+        for it in items:
+            oid = it.get("order_id") or ""
+            if oid and oid != "未关联图片":
+                rows_by_key[(it.get("park") or "", oid)].append(it)
+
+    contexts: dict[tuple[str, str], dict] = {}
+    for k in order_keys:
+        rows = rows_by_key.get(k, [])
+        attr = attr_by_key.get(k, {})
+        plate_votes = Counter(
+            r.get("plate_final") or ""
+            for r in rows
+            if (r.get("capture_status") or "vehicle") != "no_vehicle"
+            and (r.get("plate_final") or "")
+        )
+        main_plate = plate_votes.most_common(1)[0][0] if plate_votes else ""
+        main_type = attr.get("vehicle_type") or ""
+        if not main_type:
+            tv = Counter(
+                r.get("vehicle_type") or ""
+                for r in rows
+                if (r.get("capture_status") or "vehicle") != "no_vehicle"
+                and (r.get("vehicle_type") or "")
+            )
+            main_type = tv.most_common(1)[0][0] if tv else ""
+        main_color = attr.get("vehicle_color") or ""
+        main_color_conf = float(attr.get("vehicle_color_conf") or 0.0)
+        if not main_color:
+            cv = Counter(
+                r.get("vehicle_color") or ""
+                for r in rows
+                if (r.get("capture_status") or "vehicle") != "no_vehicle"
+                and (r.get("vehicle_color") or "")
+            )
+            if cv:
+                main_color, top_cnt = cv.most_common(1)[0]
+                main_color_conf = top_cnt / sum(cv.values())
+
+        first_weigh_in = None
+        last_weigh_out = None
+        first_confirmed_in = None
+        core_times: list[datetime] = []
+        core_embs: list[np.ndarray] = []
+
+        for r in rows:
+            st = r.get("stage") or ""
+            if st == "人脸":
+                continue
+            dt = _parse_ts_opt(r.get("capture_time") or "")
+            pf = r.get("plate_final") or r.get("lpr_plate") or ""
+            op = r.get("osd_plate") or ""
+            plate_ok = bool(
+                main_plate and (
+                    (pf and build_db._plate_edit_distance(pf, main_plate) <= 1.0)
+                    or (not pf and op and build_db._plate_edit_distance(op, main_plate) <= 1.0)
+                )
+            )
+            if st == "入磅" and dt:
+                if first_weigh_in is None or dt < first_weigh_in:
+                    first_weigh_in = dt
+                core_times.append(dt)
+            elif st == "出磅" and dt:
+                if last_weigh_out is None or dt > last_weigh_out:
+                    last_weigh_out = dt
+                core_times.append(dt)
+            elif st == "质检" and dt:
+                core_times.append(dt)
+            elif st == "抓拍" and dt and plate_ok:
+                core_times.append(dt)
+                d_str = _event_direction(r.get("osd_camera") or "") or _event_direction(r.get("camera_key") or "")
+                if d_str == "in" and (first_confirmed_in is None or dt < first_confirmed_in):
+                    first_confirmed_in = dt
+
+            cid = int(r["id"]) if r.get("id") is not None else -1
+            if cid in emb_by_id and (st in ("入磅", "出磅") or plate_ok):
+                core_embs.append(emb_by_id[cid])
+
+        contexts[k] = {
+            "main_plate": main_plate,
+            "main_type": main_type,
+            "main_color": main_color,
+            "main_color_conf": main_color_conf,
+            "first_weigh_in": first_weigh_in,
+            "last_weigh_out": last_weigh_out,
+            "first_confirmed_in": first_confirmed_in,
+            "t_core_min": min(core_times) if core_times else None,
+            "t_core_max": max(core_times) if core_times else None,
+            "core_embs": core_embs,
+        }
+    return contexts, emb_by_id
+
+
+def _score_item_match_confidence(
+    item: dict,
+    ctx: dict | None,
+    emb: np.ndarray | None = None,
+    corr: dict | None = None,
+) -> tuple[float | None, str, bool]:
+    """计算单张抓拍归属于当前订单的综合可信度 (0~1)，返回 (score, reason, exempt)。
+
+    - 人脸照：不参与车辆可信度打分，exempt=True（前端始终保留展示）。
+    - 非人脸未检测到车辆：0.0。
+    - 权威环节（入磅/出磅/质检）与车牌匹配主牌的抓拍：高可信（>=0.90），
+      避免低检测分的真车照片被误杀。
+    - 无车牌抓拍：综合检测置信度、外观 ReID 相似度、方向时序一致性、车型/颜色冲突评分，
+      方向硬矛盾（如进园前大门出）或属性冲突的自然落到 <0.70 被默认过滤。
+    """
+    stage = item.get("stage") or ""
+    if stage == "人脸":
+        return None, "人脸抓拍，始终保留", True
+    if (item.get("capture_status") or "vehicle") == "no_vehicle":
+        return 0.0, "未检测到车辆", False
+
+    corr = corr or {}
+    ctx = ctx or {}
+    main_plate = ctx.get("main_plate") or item.get("order_main_plate") or ""
+    main_type = ctx.get("main_type") or item.get("order_main_type") or ""
+    main_color = ctx.get("main_color") or ""
+    main_color_conf = float(ctx.get("main_color_conf") or 0.0)
+
+    # 人工明确归并/复核确认的抓拍优先视为高可信
+    pm_reason = item.get("plate_match_reason") or ""
+    if pm_reason in ("人工合并", "人工配对同车") or (
+        corr.get("plate") and main_plate
+        and build_db._plate_edit_distance(corr["plate"], main_plate) <= 1.0
+    ):
+        return 0.98, "人工已确认", False
+
+    pf = item.get("plate_final") or ""
+    if not pf and "误读" not in pm_reason:
+        cand_lpr = item.get("lpr_plate") or ""
+        if len(cand_lpr) >= 7 and float(item.get("lpr_conf") or 0.0) >= 0.90:
+            pf = cand_lpr
+    op = item.get("osd_plate") or ""
+    pf_dist = (build_db._plate_edit_distance(pf, main_plate)
+               if (pf and main_plate) else None)
+    op_dist = (build_db._plate_edit_distance(op, main_plate)
+               if (op and main_plate) else None)
+    vt = item.get("vehicle_type") or ""
+    type_conflict = bool(vt and main_type and vt != main_type)
+
+    # 权威过磅/质检环节（有车帧）：仅当识别出明确不同的有效车牌时判低可信；
+    # 俯拍/夜间导致的纯视觉车型误判不隐藏权威过磅照片。
+    if stage in ("入磅", "出磅", "质检"):
+        if pf_dist is not None and pf_dist >= 4.0:
+            return 0.25, "过磅帧车牌与订单主牌不符", False
+        if pf_dist is not None and pf_dist <= 1.0:
+            return 0.98, "过磅/质检权威环节且车牌一致", False
+        if type_conflict:
+            return 0.85, "过磅/质检权威环节（车型识别存疑）", False
+        return 0.92, "过磅/质检权威环节", False
+
+    # 未关联图片（无订单上下文）
+    oid = item.get("order_id") or ""
+    if not oid or oid == "未关联图片":
+        if item.get("similarity") is not None:
+            sim = float(item["similarity"])
+            return round(max(0.0, min(1.0, sim)), 2), f"外观相似度 {round(sim * 100)}%", False
+        det = item.get("vehicle_det_score")
+        if det is None:
+            return 0.0, "未检测到车辆", False
+        det_f = max(0.0, min(1.0, float(det)))
+        return round(det_f, 2), f"未归单抓拍（检测置信度 {round(det_f * 100)}%）", False
+
+    # 方向与订单核心时序检查
+    t = _parse_ts_opt(item.get("capture_time") or "")
+    direction = (item.get("_dir_override")
+                 or _event_direction(item.get("osd_camera") or "")
+                 or _event_direction(item.get("camera_key") or ""))
+    t_first_weigh = ctx.get("first_weigh_in")
+    t_last_out = ctx.get("last_weigh_out")
+    t_first_in = ctx.get("first_confirmed_in")
+    dir_penalty = 0.0
+    dir_reason = ""
+    if t is not None:
+        if direction == "out":
+            if (t_first_weigh and t < t_first_weigh - timedelta(minutes=10)) or (
+                t_first_in and t < t_first_in - timedelta(minutes=2)
+            ):
+                dir_penalty, dir_reason = 0.45, "入场前出现大门出"
+            elif t_last_out and t < t_last_out - timedelta(minutes=10):
+                dir_penalty, dir_reason = 0.25, "出磅前出现大门出"
+        elif direction == "in":
+            if t_last_out and t > t_last_out + timedelta(minutes=5):
+                dir_penalty, dir_reason = 0.45, "出磅后出现大门进"
+            elif t_first_weigh and t > t_first_weigh + timedelta(minutes=15):
+                dir_penalty, dir_reason = 0.20, "入磅后出现大门进"
+        elif direction == "unload":
+            starts = [x for x in (t_first_in, t_first_weigh) if x]
+            t_start_bound = min(starts) if starts else None
+            if (t_start_bound and t < t_start_bound - timedelta(minutes=15)) or (
+                t_last_out and t > t_last_out + timedelta(minutes=15)
+            ):
+                dir_penalty, dir_reason = 0.30, "非在场时段出现仓库抓拍"
+        else:
+            t_min = ctx.get("t_core_min")
+            t_max = ctx.get("t_core_max")
+            if t_min and t < t_min - timedelta(minutes=45):
+                dir_penalty, dir_reason = 0.20, "显著早于订单核心时段"
+            elif t_max and t > t_max + timedelta(minutes=45):
+                dir_penalty, dir_reason = 0.20, "显著晚于订单核心时段"
+
+    # 外观 ReID 相似度（相对订单核心锚点帧）
+    reid_sim = None
+    core_embs = ctx.get("core_embs") or []
+    if emb is not None and core_embs:
+        reid_sim = max(float(np.dot(emb, a)) for a in core_embs)
+
+    # 1) 车牌匹配订单主牌
+    if (pf_dist is not None and pf_dist <= 1.0) or (
+        not pf and op_dist is not None and op_dist <= 1.0
+    ):
+        osd_only = pf_dist is None
+        score = 0.90 if osd_only else (0.95 if pf_dist == 0.0 else 0.92)
+        reasons = ["OSD车牌与主牌一致" if osd_only else "车牌与订单主牌一致"]
+        if osd_only and type_conflict:
+            score -= 0.25
+            reasons.append("车型与订单主车不符")
+        if osd_only and dir_penalty >= 0.45:
+            score -= 0.25
+            reasons.append(dir_reason)
+        return round(max(0.05, min(0.99, score)), 2), "；".join(reasons), False
+
+    # 2) 车牌与订单主牌不符
+    if pf_dist is not None and pf_dist > 1.0:
+        if pf_dist >= 4.0:
+            return 0.15, "车牌与订单主牌明显不符", False
+        score = 0.55
+        reasons = ["车牌与主牌存在差异"]
+        if reid_sim is not None and reid_sim >= 0.72:
+            score += 0.10
+        if type_conflict:
+            score -= 0.20
+            reasons.append("车型不符")
+        if dir_penalty >= 0.45:
+            score -= 0.20
+            reasons.append(dir_reason)
+        return round(max(0.05, min(0.95, score)), 2), "；".join(reasons), False
+
+    # 3) 无车牌抓拍：综合检测置信度、外观相似度、方向时序、车型/颜色冲突
+    det = float(item["vehicle_det_score"]) if item.get("vehicle_det_score") is not None else 0.50
+    score = 0.50 + 0.30 * min(1.0, max(0.0, det) / 0.85)
+    reasons: list[str] = []
+    if det < 0.50:
+        score -= 0.10
+        reasons.append(f"检测置信度偏低({round(det * 100)}%)")
+    if reid_sim is not None:
+        if reid_sim >= 0.75:
+            score += 0.10
+            reasons.append(f"外观高度相似({round(reid_sim * 100)}%)")
+        elif reid_sim >= 0.62:
+            score += 0.03
+        elif reid_sim < 0.50:
+            score -= 0.18
+            reasons.append(f"外观相似度低({round(reid_sim * 100)}%)")
+        elif reid_sim < 0.58:
+            score -= 0.08
+            reasons.append(f"外观相似度偏低({round(reid_sim * 100)}%)")
+    if dir_penalty > 0:
+        score -= dir_penalty
+        reasons.append(dir_reason)
+    if type_conflict:
+        score -= 0.40
+        reasons.append("车型与订单主车不符")
+    vc = item.get("vehicle_color") or ""
+    vc_conf = float(item.get("vehicle_color_conf") or 0.0)
+    if vc and main_color and vc != main_color and vc_conf >= 0.65 and main_color_conf >= 0.60:
+        score -= 0.20
+        reasons.append("颜色与订单主车不符")
+    if not reasons:
+        reasons.append("无车牌，综合检测与外观评估")
+    return round(max(0.05, min(0.95, score)), 2), "；".join(reasons), False
+
+
+def attach_match_confidence(
+    items: list[dict],
+    db: sqlite3.Connection | None = None,
+    corrections: dict[int, dict] | None = None,
+) -> list[dict]:
+    """给抓拍列表附上综合归属可信度字段（match_confidence / match_confidence_reason / match_confidence_exempt）。"""
+    if not items:
+        return items
+    contexts, emb_by_id = _build_order_confidence_contexts(db, items)
+    corrections = corrections or {}
+    for item in items:
+        oid = item.get("order_id") or ""
+        ctx = contexts.get((item.get("park") or "", oid)) if (oid and oid != "未关联图片") else None
+        cid = int(item["id"]) if item.get("id") is not None else -1
+        score, reason, exempt = _score_item_match_confidence(
+            item, ctx, emb=emb_by_id.get(cid), corr=corrections.get(cid)
+        )
+        item["match_confidence"] = score
+        item["match_confidence_reason"] = reason
+        item["match_confidence_exempt"] = exempt
+    return items
 
 
 def fetch_label_corrections(db, capture_ids) -> dict[int, dict]:
@@ -1600,15 +1980,19 @@ def track_by_img():
                       AND capture_status='no_vehicle' {TRACK_ORDER}""",
                 (capture_id, capture_id),
             ).fetchall()
+            res_items = [dict(row) for row in rows]
+            _enrich_items_with_annotations_and_status(db, res_items)
             return jsonify({"method": "未识别到车辆", "vehicle_id": None,
-                            "items": [dict(row) for row in rows]})
+                            "items": res_items})
         if query["vehicle_id"]:
             rows = db.execute(
                 f"SELECT {CAPTURE_FIELDS} FROM captures WHERE vehicle_id=? {TRACK_ORDER}",
                 (query["vehicle_id"],),
             ).fetchall()
+            res_items = annotate_order_plates([dict(row) for row in rows], db)
+            _enrich_items_with_annotations_and_status(db, res_items)
             return jsonify({"method": "关联车辆", "vehicle_id": query["vehicle_id"],
-                            "items": [dict(row) for row in rows]})
+                            "items": res_items})
         if not query["reid_embedding"]:
             return jsonify({"error": "该图片尚未提取外观特征", "items": []}), 422
 
@@ -1643,6 +2027,10 @@ def track_by_img():
             item["similarity"] = round(similarity, 3)
             items.append(item)
     items.sort(key=lambda item: item["similarity"], reverse=True)
+    for item in items:
+        item["match_confidence"] = round(float(item["similarity"]), 2)
+        item["match_confidence_reason"] = f"外观相似度 {round(float(item['similarity']) * 100)}%"
+        item["match_confidence_exempt"] = False
     return jsonify({"method": "外观相似度", "items": items})
 
 

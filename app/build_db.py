@@ -2905,13 +2905,15 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
                         plate_note=note)
         return best["key"], evidence, ""
 
-    # 无车牌锚定：外观相似度阈值 + 对次优的领先幅度。外观分不出胜负时
-    # （领先不足——同型同色货车常态）按时间差就近裁决：照片夹在两个订单
-    # 之间时自动归时间更近的一单，不再搁置；两单时间差彼此 <300 秒仍是
-    # 真歧义（无法分辨是哪一次），保持待人工判断，避免硬币翻面。
-    candidates.sort(key=lambda c: (-c["sim"], c["time_diff"]))
-    best = candidates[0]
-    second = candidates[1] if len(candidates) > 1 else None
+    # 无车牌锚定：先剔除方向与订单时段硬逆序的候选（与有车牌分支一致，防止把进场前
+    # 40 分钟的大门出或出磅后的大门进无牌车塞进订单）；剩余候选按外观相似度阈值 +
+    # 领先幅度匹配，领先不足时按方向惩罚+时间差就近裁决。
+    valid_unplated = [c for c in candidates if c["dir_penalty"] < 10800]
+    if not valid_unplated:
+        return None, evidence, "方向与订单时段矛盾，待人工判断"
+    valid_unplated.sort(key=lambda c: (-c["sim"], c["dir_penalty"], c["time_diff"]))
+    best = valid_unplated[0]
+    second = valid_unplated[1] if len(valid_unplated) > 1 else None
     lead = best["sim"] - second["sim"] if second else 1.0
     if best["sim"] < sim_threshold:
         return None, evidence, "最高相似度低于阈值"
@@ -2920,10 +2922,10 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
                         time_diff_seconds=int(best["time_diff"]),
                         plate_note="无车牌，外观+时间匹配")
         return best["key"], evidence, ""
-    by_time = sorted(candidates, key=lambda c: (c["time_diff"], -c["sim"]))
+    by_time = sorted(valid_unplated, key=lambda c: (c["dir_penalty"], c["time_diff"], -c["sim"]))
     nearest = by_time[0]
     runner = by_time[1] if len(by_time) > 1 else None
-    if runner and runner["time_diff"] - nearest["time_diff"] < 300:
+    if runner and runner["dir_penalty"] == nearest["dir_penalty"] and runner["time_diff"] - nearest["time_diff"] < 300:
         return None, evidence, "候选订单时间差接近，待人工判断"
     evidence.update(similarity=nearest["sim"],
                     time_diff_seconds=int(nearest["time_diff"]),

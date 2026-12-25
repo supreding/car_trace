@@ -1043,6 +1043,119 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         server.attach_capture_statuses(solo_qc)
         self.assertEqual(solo_qc[0]["progress_status"], "等待入磅")
 
+    def test_face_captures_excluded_from_vehicle_progress_status(self):
+        """人脸照片（司机身份快照）不参与车辆进度状态推导：
+        1) 无论位于订单内何处（出磅后超时、出磅后短时、仅有入磅、首张或无时间），单张进度状态均为空且非推定；
+        2) 未关联图片中的人脸同样状态为空；
+        3) 整单进度 compute_progress_status 忽略人脸事件，不被其污染进园锚点或静默/离场判定。"""
+        caps = [
+            {"id": 501, "order_id": "ORD_FACE", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-23 09:13:11", "osd_camera": "", "capture_status": "vehicle"},
+            {"id": 502, "order_id": "ORD_FACE", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-23 11:55:37", "osd_camera": "", "capture_status": "vehicle"},
+            # 出磅后 76 分钟拍人脸（截图 #73211 场景）：不得标为「大门出(推定)」或「出磅中」
+            {"id": 503, "order_id": "ORD_FACE", "park": "P1", "stage": "人脸",
+             "capture_time": "2026-12-23 13:12:13", "osd_camera": "", "capture_status": "no_vehicle"},
+            # 无时间的人脸照
+            {"id": 504, "order_id": "ORD_FACE", "park": "P1", "stage": "人脸",
+             "capture_time": "", "osd_camera": "", "capture_status": "no_vehicle"},
+            # 未关联图片中的人脸照（即使携带方向也不标车辆进度）
+            {"id": 505, "order_id": "未关联图片", "park": "P1", "stage": "人脸",
+             "capture_time": "2026-12-23 13:15:00", "osd_camera": "大门抓拍出", "capture_status": "no_vehicle"},
+        ]
+        server.attach_capture_statuses(caps)
+        self.assertEqual([c["progress_status"] for c in caps], ["入磅中", "出磅中", "", "", ""])
+        for c in caps[2:]:
+            self.assertFalse(c["progress_assumed"])
+            self.assertEqual(c["progress_note"], "")
+            self.assertNotIn("progress_minutes", c)
+
+        # 整单进度推导忽略人脸事件：仅有人脸时进度为空；有人脸+入磅时不受人脸时间污染
+        only_face = server.compute_progress_status(
+            [("2026-12-23 13:12:13", "人脸")],
+            now=datetime(2026, 12, 23, 13, 15, 0),
+        )
+        self.assertEqual(only_face["progress_status"], "")
+        with_face = server.compute_progress_status(
+            [("2026-12-23 09:13:11", "入磅"), ("2026-12-23 13:12:13", "人脸")],
+            now=datetime(2026, 12, 23, 13, 15, 0),
+        )
+        self.assertEqual(with_face["last_stage"], "入磅")
+        self.assertEqual(with_face["last_event_time"], "2026-12-23 09:13:11")
+
+    def test_composite_match_confidence_and_unplated_direction_guard(self):
+        """综合归属可信度评分 + 主页面默认 70% 开关 + 无牌归单方向时序防线：
+        - 进门前出现无牌大门出（如 07:21 det=37%、07:24 det=77% 异色）：综合可信度 < 0.70 被过滤；
+        - 实锤同牌抓拍（即使 det=52%）：综合可信度 >= 0.90 不误杀；
+        - 人脸照：match_confidence_exempt=True 始终保留；其他 no_vehicle：0.0 被隐藏；
+        - build_db._match_loose_to_order 无牌分支同样拒绝方向硬矛盾（入磅前大门出）。"""
+        items = [
+            # 模拟截图 订单 109012612180001：两张早于进门 40 分钟的无牌大门出
+            {"id": 71334, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 07:21:12", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "", "vehicle_det_score": 0.37,
+             "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
+            {"id": 71335, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 07:24:59", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "", "vehicle_det_score": 0.77,
+             "vehicle_color": "yellow", "vehicle_color_conf": 0.71, "vehicle_type": "truck"},
+            # 实锤同牌进门（检测分仅 52%，但车牌实锤 皖KU0123）
+            {"id": 71368, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 08:02:34", "osd_camera": "大门抓拍进",
+             "capture_status": "vehicle", "plate_final": "皖KU0123", "vehicle_det_score": 0.52,
+             "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
+            {"id": 71369, "order_id": "ORD_MIX", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 08:10:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0123", "vehicle_det_score": 0.36,
+             "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
+            # 人脸照（始终保留）与非人脸无车照（0.0 被隐藏）
+            {"id": 71370, "order_id": "ORD_MIX", "park": "P1", "stage": "人脸",
+             "capture_time": "2026-12-18 09:00:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": ""},
+            {"id": 71371, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 09:05:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": ""},
+        ]
+        server.attach_match_confidence(items, db=None)
+        by_id = {x["id"]: x for x in items}
+        self.assertLess(by_id[71334]["match_confidence"], 0.70)
+        self.assertLess(by_id[71335]["match_confidence"], 0.70)
+        self.assertGreaterEqual(by_id[71368]["match_confidence"], 0.90)
+        self.assertGreaterEqual(by_id[71369]["match_confidence"], 0.90)
+        self.assertTrue(by_id[71370]["match_confidence_exempt"])
+        self.assertIsNone(by_id[71370]["match_confidence"])
+        self.assertEqual(by_id[71371]["match_confidence"], 0.0)
+        self.assertFalse(by_id[71371]["match_confidence_exempt"])
+
+        # 前端默认勾选综合可信度开关且阈值为 70
+        from pathlib import Path
+        import build_db
+        html = (Path(__file__).resolve().parent / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="confEnabled" checked', html)
+        self.assertIn('id="confMin" min="0" max="100" step="5" value="70"', html)
+
+        # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
+        emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        orders = {
+            ("P1", "ORD_MIX"): {
+                "park": "P1", "consensus_plate": "皖KU0123", "strong_plates": ["皖KU0123"],
+                "main_type": "truck",
+                "times": [datetime(2026, 12, 18, 8, 10, 0), datetime(2026, 12, 18, 9, 40, 0)],
+                "anchor_times": [datetime(2026, 12, 18, 8, 10, 0), datetime(2026, 12, 18, 9, 40, 0)],
+                "first_weigh_in": datetime(2026, 12, 18, 8, 10, 0),
+                "last_weigh_out": datetime(2026, 12, 18, 9, 40, 0),
+                "embs": [emb],
+            }
+        }
+        loose_early_out = {
+            "park": "P1", "dt": datetime(2026, 12, 18, 7, 24, 59),
+            "plate": "", "lpr_plate": "", "osd_plate": "", "guard_plate": "",
+            "osd_camera": "大门抓拍出", "vehicle_type": "truck", "emb": emb,
+        }
+        matched, _ev, skip = build_db._match_loose_capture(loose_early_out, orders, 7200, 0.55, 0.03)
+        self.assertIsNone(matched)
+        self.assertIn("方向与订单时段矛盾", skip)
+
     def test_internal_date_range_filtering(self):
         """内部接口 /api/orders、/api/vehicles、/api/search 支持 date_from/date_to 闭区间查询（含倒序自动交换）。"""
         client = server.app.test_client()
