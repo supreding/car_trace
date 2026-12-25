@@ -1127,12 +1127,14 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertEqual(by_id[71371]["match_confidence"], 0.0)
         self.assertFalse(by_id[71371]["match_confidence_exempt"])
 
-        # 前端默认勾选综合可信度开关且阈值为 70
+        # 前端默认勾选综合可信度开关且阈值为 70，不再展示旧版可疑照片折叠组
         from pathlib import Path
         import build_db
         html = (Path(__file__).resolve().parent / "templates" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="confEnabled" checked', html)
         self.assertIn('id="confMin" min="0" max="100" step="5" value="70"', html)
+        self.assertNotIn("suspectGroupHTML", html)
+        self.assertNotIn("可疑照片", html)
 
         # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
         emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
