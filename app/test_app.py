@@ -1214,6 +1214,84 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         counts = [p["captures"] for p in parks]
         self.assertEqual(counts, sorted(counts, reverse=True))
 
+        # 免可信度屏蔽规则（需带 DB 验证）：
+        # 1) 整个园区不存在「未关联图片」文件夹 -> 该园所有订单全部 exempt=True, score=None；
+        # 2) 有「未关联图片」的园区，但订单文件夹自带非人脸图片 <=4 张 -> 该订单全部 exempt=True, score=None；
+        # 3) 「与订单无关车辆」（未关联图片）本身 -> exempt=True, score=None；
+        # 4) 有「未关联图片」的园区且订单自带图片 >4 张 -> 正常执行异牌/多车无牌折叠。
+        import sqlite3
+        mem = sqlite3.connect(":memory:")
+        mem.row_factory = sqlite3.Row
+        build_db.ensure_schema(mem)
+        build_db.ensure_loose_assignments_schema(mem)
+        # 园区 A：无未关联图片，订单 OA1 有 6 张图（含异牌与多车无牌）-> 全部免屏蔽
+        for idx, (st, pf, ev) in enumerate([
+            ("入磅", "皖KA1111", 0), ("入磅", "皖KA1111", 0), ("入磅", "SY52", 0),
+            ("出磅", "皖KA1111", 0), ("出磅", "", 1), ("抓拍", "", 0),
+        ], start=1):
+            mem.execute(
+                """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
+                                         plate_final, lpr_plate, lpr_conf, vehicle_type)
+                   VALUES (?, '无散图园区', 'OA1', ?, '2026-12-20 10:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
+                (idx, st, pf, pf or None),
+            )
+            if ev:
+                mem.execute("INSERT INTO vehicle_instances (capture_id, instance_index) VALUES (?, 1)", (idx,))
+        # 园区 B：存在未关联图片；OB_SMALL 自带 4 张（+1 张从未关联归入=共 5 张）-> 自带<=4 免屏蔽；
+        # OB_BIG 自带 5 张 -> 正常屏蔽异牌
+        mem.execute(
+            """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status, vehicle_type)
+               VALUES (100, '有散图园区', '未关联图片', '抓拍', '2026-12-20 09:00:00', 'vehicle', 'truck')"""
+        )
+        for idx, (st, pf) in enumerate([
+            ("入磅", "皖KB2222"), ("入磅", "SY52"), ("出磅", "皖KB2222"), ("出磅", ""), ("抓拍", ""),
+        ], start=201):
+            mem.execute(
+                """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
+                                         plate_final, lpr_plate, lpr_conf, vehicle_type)
+                   VALUES (?, '有散图园区', 'OB_SMALL', ?, '2026-12-20 10:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
+                (idx, st, pf, pf or None),
+            )
+        mem.execute(
+            """INSERT INTO loose_assignments (capture_id, park, from_order, to_order, moved_at)
+               VALUES (205, '有散图园区', '未关联图片', 'OB_SMALL', '2026-12-20T10:05:00')"""
+        )
+        for idx, (st, pf) in enumerate([
+            ("入磅", "皖KB3333"), ("入磅", "皖KB3333"), ("入磅", "SY52"),
+            ("出磅", "皖KB3333"), ("出磅", "皖KB3333"),
+        ], start=301):
+            mem.execute(
+                """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
+                                         plate_final, lpr_plate, lpr_conf, vehicle_type)
+                   VALUES (?, '有散图园区', 'OB_BIG', ?, '2026-12-20 11:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
+                (idx, st, pf, pf or None),
+            )
+        mem.commit()
+
+        q_items = [dict(r) for r in mem.execute(
+            """SELECT id, park, order_id, stage, capture_time, capture_status,
+                      plate_final, lpr_plate, lpr_conf, osd_plate, vehicle_type,
+                      (SELECT COUNT(*) FROM vehicle_instances WHERE capture_id=captures.id AND instance_index>0) AS extra_vehicles
+               FROM captures"""
+        ).fetchall()]
+        server.attach_match_confidence(q_items, db=mem)
+        q_by_id = {x["id"]: x for x in q_items}
+        # 园区 A（无未关联图片）：全部免屏蔽、无红标
+        for cid in range(1, 7):
+            self.assertTrue(q_by_id[cid]["match_confidence_exempt"], q_by_id[cid])
+            self.assertIsNone(q_by_id[cid]["match_confidence"], q_by_id[cid])
+        # 未关联图片本身：免屏蔽、无红标
+        self.assertTrue(q_by_id[100]["match_confidence_exempt"])
+        self.assertIsNone(q_by_id[100]["match_confidence"])
+        # OB_SMALL（自带 4 张 + 归入 1 张）：全部免屏蔽、无红标
+        for cid in range(201, 206):
+            self.assertTrue(q_by_id[cid]["match_confidence_exempt"], q_by_id[cid])
+            self.assertIsNone(q_by_id[cid]["match_confidence"], q_by_id[cid])
+        # OB_BIG（自带 5 张 > 4）：异牌 #303 仍拉低至 0.20 可折叠
+        self.assertFalse(q_by_id[303]["match_confidence_exempt"])
+        self.assertLess(q_by_id[303]["match_confidence"], 0.30)
+        mem.close()
+
         # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
         emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         orders = {

@@ -1221,10 +1221,42 @@ def _build_order_confidence_contexts(
     rows_by_key: dict[tuple[str, str], list[dict]] = defaultdict(list)
     attr_by_key: dict[tuple[str, str], dict] = {}
     emb_by_id: dict[int, np.ndarray] = {}
+    parks_with_loose: set[str] | None = None
+    loose_moved_ids: set[int] = set()
 
     if db is not None:
         oids = sorted({oid for _, oid in order_keys})
+        parks_in_scope = sorted({p for p, _ in order_keys})
         ph = ",".join("?" * len(oids))
+        p_ph = ",".join("?" * len(parks_in_scope))
+        # 判断各园区是否存在（或曾存在）「未关联图片」文件夹：
+        # 既查 captures.order_id='未关联图片'，也查 loose_assignments.from_order='未关联图片'
+        parks_with_loose = {
+            r[0] for r in db.execute(
+                f"""SELECT DISTINCT coalesce(park,'') FROM captures
+                    WHERE coalesce(park,'') IN ({p_ph})
+                      AND order_id='未关联图片' AND {QUARANTINE_EXCLUDE}""",
+                parks_in_scope,
+            ).fetchall()
+        }
+        try:
+            parks_with_loose |= {
+                r[0] for r in db.execute(
+                    f"""SELECT DISTINCT coalesce(park,'') FROM loose_assignments
+                        WHERE coalesce(park,'') IN ({p_ph})
+                          AND from_order='未关联图片'""",
+                    parks_in_scope,
+                ).fetchall()
+            }
+            loose_moved_ids = {
+                int(r[0]) for r in db.execute(
+                    f"""SELECT capture_id FROM loose_assignments
+                        WHERE from_order='未关联图片' AND to_order IN ({ph})""",
+                    oids,
+                ).fetchall()
+            }
+        except sqlite3.OperationalError:
+            pass
         for ar in db.execute(
             f"""SELECT coalesce(park,'') AS park, order_id,
                        coalesce(vehicle_color,'') AS vehicle_color,
@@ -1332,6 +1364,22 @@ def _build_order_confidence_contexts(
             if cid in emb_by_id and (st in ("入磅", "出磅") or plate_ok):
                 core_embs.append(emb_by_id[cid])
 
+        # 免可信度屏蔽判定：
+        # 1) 该园区整个园区不存在「未关联图片」文件夹；
+        # 2) 该订单文件夹自带图片（排除从「未关联图片」自动归入的与人脸）<= 4 张。
+        park_no_loose = (parks_with_loose is not None) and (k[0] not in parks_with_loose)
+        native_count = sum(
+            1 for r in rows
+            if (r.get("stage") or "") != "人脸"
+            and (r.get("id") is None or int(r["id"]) not in loose_moved_ids)
+        )
+        small_native_order = 0 < native_count <= 4
+        exempt_order = park_no_loose or small_native_order
+        exempt_reason = (
+            "该园区无未关联图片目录，免置信度屏蔽" if park_no_loose
+            else ("订单自带图片≤4张，免置信度屏蔽" if small_native_order else "")
+        )
+
         contexts[k] = {
             "main_plate": main_plate,
             "main_type": main_type,
@@ -1343,6 +1391,8 @@ def _build_order_confidence_contexts(
             "t_core_min": min(core_times) if core_times else None,
             "t_core_max": max(core_times) if core_times else None,
             "core_embs": core_embs,
+            "exempt_order": exempt_order,
+            "exempt_order_reason": exempt_reason,
         }
     return contexts, emb_by_id
 
@@ -1355,7 +1405,8 @@ def _score_item_match_confidence(
 ) -> tuple[float | None, str, bool]:
     """计算单张抓拍归属于当前订单的综合可信度 (0~1)，返回 (score, reason, exempt)。
 
-    - 人脸照：不参与车辆可信度打分，exempt=True（前端始终保留）。
+    - 人脸照、与订单无关车辆（未关联图片）、所在园区无「未关联图片」目录、
+      或订单自带图片 <=4 张：不参与综合可信度屏蔽，也不展示可信度标签（exempt=True, score=None）。
     - 同帧检测到两辆车及以上且主车、OSD 与同帧其他车辆均未识别出车牌：
       无论环节一律拉低综合可信度（0.30，exempt=False），默认阈值折叠隐藏。
     - 过磅/质检人工环节（入磅/出磅/质检）：
@@ -1376,6 +1427,11 @@ def _score_item_match_confidence(
 
     corr = corr or {}
     ctx = ctx or {}
+    oid = item.get("order_id") or ""
+    if oid == "未关联图片" and item.get("similarity") is None:
+        return None, "与订单无关车辆，免置信度屏蔽", True
+    if ctx.get("exempt_order"):
+        return None, ctx.get("exempt_order_reason") or "免综合可信度屏蔽", True
     main_plate = ctx.get("main_plate") or item.get("order_main_plate") or ""
     main_type = ctx.get("main_type") or item.get("order_main_type") or ""
     main_color = ctx.get("main_color") or ""
