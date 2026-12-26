@@ -969,10 +969,28 @@
           ? (isForcedStage ? "" : `<span class="badge amber">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%（低）</span>`)
           : `<span class="badge green">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%</span>`) : "",
         x.ocr_status && x.ocr_status !== "ok" ? '<span class="badge amber">时间不确定</span>' : "",
-        x.plate_final ? `<span class="badge blue">${esc(x.plate_final)}</span>` : "",
+        x.plate_final ? `<span class="badge blue">${esc(x.plate_final)}</span>`
+          : ((x.lpr_plate || x.plate_observed)
+            ? `<span class="badge" title="模型原始识别车牌（因与订单主牌差异过大未采纳为主牌）">原识 ${esc(x.lpr_plate || x.plate_observed)}${x.lpr_conf ? ` ${Math.round(x.lpr_conf * 100)}%` : ""}</span>`
+            : ""),
         x.vehicle_color ? `<span class="badge">${esc(COLOR_CN[x.vehicle_color] || x.vehicle_color)}${x.vehicle_color_conf ? ` ${Math.round(x.vehicle_color_conf * 100)}%` : ""}</span>` : "",
         x.vehicle_type ? `<span class="badge">${esc(TYPE_CN[x.vehicle_type] || x.vehicle_type)}${x.vehicle_type_conf ? ` ${Math.round(x.vehicle_type_conf * 100)}%` : ""}</span>` : "",
       ].join("");
+      const plateParts = [];
+      if (x.plate_final) {
+        const confTxt = (x.lpr_plate && x.lpr_conf) ? ` (${Math.round(x.lpr_conf * 100)}%)` : "";
+        plateParts.push(`${x.plate_final}${confTxt}`);
+      }
+      if (x.lpr_plate && x.lpr_plate !== x.plate_final) {
+        const confTxt = x.lpr_conf ? ` ${Math.round(x.lpr_conf * 100)}%` : "";
+        plateParts.push(`图像原识 ${x.lpr_plate}${confTxt}${!x.plate_final ? "（已清洗）" : ""}`);
+      } else if (!x.plate_final && x.plate_observed) {
+        plateParts.push(`原识 ${x.plate_observed}（已清洗）`);
+      }
+      if (x.extra_plates) {
+        plateParts.push(`同帧另识 ${x.extra_plates}`);
+      }
+      const plateSummary = plateParts.length ? plateParts.join(" · ") : "—";
       return `<div id="tlw-${x.id}">
     <div class="tl-row">
     <div class="tl-time"><div class="hms">${esc(hmsOf(x.capture_time) || "--:--:--")}</div><div class="d">${esc(x.date || "")}</div>
@@ -987,6 +1005,7 @@
         <span>订单号</span><b><a href="javascript:void 0" onclick="gotoOrder('${esc(x.order_id || "")}')">${esc(x.order_id || "—")}</a></b>
         ${multiPark ? `<span>园区</span><b>${esc(x.park || "未标注园区")}</b>` : ""}
         <span>阶段/摄像头</span><b>${esc(x.camera_key || "—")}</b>
+        <span>识别车牌</span><b>${esc(plateSummary)}</b>
         <span>车牌(OSD参考)</span><b>${esc(x.osd_plate || "—")}</b>
         <span>抓拍编号</span><b>#${x.id} · 画质 ${x.quality_score ?? "—"}</b>
         <span>状态</span><b>${esc(x.stage === "人脸" ? (x.status_reason || "人脸抓拍，非车辆图片") : (x.capture_status === "no_vehicle" ? "未检测到车辆" : (x.status_reason || "正常")))}</b>

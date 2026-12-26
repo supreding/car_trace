@@ -166,6 +166,13 @@ CAPTURE_FIELDS = """
     vehicle_crop_path, vehicle_box, crop_source, detection_count, vehicle_det_score,
     (SELECT COUNT(*) FROM vehicle_instances WHERE capture_id=captures.id
      AND instance_index>0) AS extra_vehicles,
+    (SELECT GROUP_CONCAT(
+       lpr_plate || CASE WHEN coalesce(lpr_conf,0)>0
+         THEN '(' || CAST(ROUND(lpr_conf*100) AS INTEGER) || '%)' ELSE '' END,
+       '、')
+     FROM vehicle_instances
+     WHERE capture_id=captures.id AND instance_index>0
+       AND coalesce(lpr_plate,'')!='') AS extra_plates,
     reid_source, reid_model_version,
     quality_score, vehicle_id, capture_status, status_reason
 """
