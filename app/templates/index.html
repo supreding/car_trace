@@ -969,7 +969,6 @@
           ? (isForcedStage ? "" : `<span class="badge amber">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%（低）</span>`)
           : `<span class="badge green">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%</span>`) : "",
         x.ocr_status && x.ocr_status !== "ok" ? '<span class="badge amber">时间不确定</span>' : "",
-        (x.status_reason || "").includes("待人工复核") ? '<span class="badge red">属性冲突待复核</span>' : "",
         x.plate_final ? `<span class="badge blue">${esc(x.plate_final)}</span>` : "",
         x.vehicle_color ? `<span class="badge">${esc(COLOR_CN[x.vehicle_color] || x.vehicle_color)}${x.vehicle_color_conf ? ` ${Math.round(x.vehicle_color_conf * 100)}%` : ""}</span>` : "",
         x.vehicle_type ? `<span class="badge">${esc(TYPE_CN[x.vehicle_type] || x.vehicle_type)}${x.vehicle_type_conf ? ` ${Math.round(x.vehicle_type_conf * 100)}%` : ""}</span>` : "",
