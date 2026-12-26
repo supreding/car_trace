@@ -129,35 +129,45 @@ def project_file(path: str | Path) -> Path:
 # allow_partial=True 时保留，供后续无视首字+形近+缺位匹配使用（实施文档 13.1）。
 _PROVINCE_CHARS = "京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼"
 PLATE_RE = re.compile(
-    rf"[{_PROVINCE_CHARS}][A-Z][A-Z0-9挂学警港澳使领]{{5,6}}"
+    rf"[{_PROVINCE_CHARS}][A-Z][A-Z0-9]{{5,6}}"
+)
+# 带挂/学/警等车尾特殊字的完整牌照（如 皖KSY52挂）：命中后直接去掉尾字保留主体
+_PLATE_SUFFIX_FULL_RE = re.compile(
+    rf"([{_PROVINCE_CHARS}][A-Z][A-Z0-9]{{4,6}})[挂学警港澳使领]"
 )
 _PLATE_PARTIAL_PROV_RE = re.compile(
-    rf"[{_PROVINCE_CHARS}][A-Z0-9][A-Z0-9挂学警港澳使领]{{4,6}}"
+    rf"[{_PROVINCE_CHARS}][A-Z0-9]{{2,6}}"
 )
 _PLATE_PARTIAL_NOPROV_RE = re.compile(
-    r"(?<![A-Z0-9])[A-Z][A-Z0-9挂学警港澳使领]{4,6}(?![A-Z0-9])"
+    r"(?<![A-Z0-9])[A-Z0-9]{3,7}(?![A-Z0-9])"
 )
 # 常见非车牌设备编号/车型型号前缀（避免 allow_partial 误把 DMC01 / CA4250 当车牌）
-_NON_PLATE_NOISE_RE = re.compile(r"^(?:DMC|DMR|CAM|J6P|CA\d{4}|FAW)")
+_NON_PLATE_NOISE_RE = re.compile(r"^(?:DMC|DMR|CAM|CK\d|J6P|CA\d{4}|FAW)")
 
 
 def normalize_plate(value: str | None, allow_partial: bool = False) -> str:
     if not value:
         return ""
     value = value.upper().replace(" ", "").replace("·", "").replace("-", "")
-    value = re.sub(r"[^\u4e00-\u9fffA-Z0-9挂学警港澳使领]", "", value)
+    value = re.sub(r"[^\u4e00-\u9fffA-Z0-9]", "", value)
     match = PLATE_RE.search(value)
     if match:
         return match.group(0)
+    match_sfx = _PLATE_SUFFIX_FULL_RE.search(value)
+    if match_sfx:
+        return match_sfx.group(1)
     if not allow_partial:
         return ""
     for regex in (_PLATE_PARTIAL_PROV_RE, _PLATE_PARTIAL_NOPROV_RE):
         for m in regex.finditer(value):
             cand = m.group(0)
-            body = cand[1:] if ("\u4e00" <= cand[0] <= "\u9fff") else cand
-            if len(body) < 5 or len(body) > 7:
+            has_prov = "\u4e00" <= cand[0] <= "\u9fff"
+            body = cand[1:] if has_prov else cand
+            if len(body) < 3 or len(body) > 7:
                 continue
             if sum(ch.isdigit() for ch in body) < 2:
+                continue
+            if not has_prov and not any("A" <= ch <= "Z" for ch in body):
                 continue
             if _NON_PLATE_NOISE_RE.match(body):
                 continue

@@ -226,8 +226,16 @@ def test_fuzzy_plate_matching_rules() -> None:
     assert build_db._plate_edit_distance("皖K5713A", "K5713A") == 0.0
     assert build_db.normalize_plate("K5713A", allow_partial=True) == "K5713A"
     assert build_db.normalize_plate("皖K5713", allow_partial=True) == "皖K5713"
+    # 挂车尾字直接去掉，且 >=3 位残缺车牌保留（如 #5508 的 SY52桂 -> SY52、K52 -> K52）
+    assert build_db.normalize_plate("皖KSY52挂", allow_partial=False) == "皖KSY52"
+    assert build_db.normalize_plate("SY52桂", allow_partial=True) == "SY52"
+    assert build_db.normalize_plate("SY52挂", allow_partial=True) == "SY52"
+    assert build_db.normalize_plate("K52", allow_partial=True) == "K52"
+    assert build_db.normalize_plate("皖K52", allow_partial=True) == "皖K52"
+    assert build_db.normalize_plate("皖A8", allow_partial=True) == ""
+    assert build_db.normalize_plate("2026", allow_partial=True) == ""
     # 噪声型号不得误当残缺车牌
-    for noise in ("DMC01", "DMR02", "J6P", "CA4250", "FAW123"):
+    for noise in ("DMC01", "DMR02", "J6P", "CA4250", "FAW123", "CAM01", "CK01"):
         assert build_db.normalize_plate(noise, allow_partial=True) == "", f"噪声被误收: {noise}"
 
     # 2) 易混淆字符：O<->0、I<->1 成本 0.0；形近对 0.5（两处形近=1.0 仍匹配）

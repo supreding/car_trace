@@ -1135,14 +1135,14 @@ def plate_pass(
             raw_plate = result["plate"]
             lpr_conf = result["conf"]
             lpr_plate = build_db.normalize_plate(raw_plate, allow_partial=False)
-            # 完整标准车牌置信度 >=0.55 即采用；首字省份缺失或少 1 位的模糊读数
-            # 在较高置信度 (>=0.70) 下保留，交由无视首字+形近+缺位规则参与匹配。
+            # 完整标准车牌置信度 >=0.55 即采用；残缺读数（>=3位主体，如去尾字后的 SY52）
+            # 在较高置信度 (>=0.70) 下保留，不再因不足 5 位被丢弃。
             if lpr_plate:
                 if len(lpr_plate) < 5 or lpr_conf < 0.55:
                     lpr_plate, lpr_conf = "", 0.0
             elif lpr_conf >= 0.70:
                 lpr_plate = build_db.normalize_plate(raw_plate, allow_partial=True)
-                if len(build_db._plate_body(lpr_plate)) < 5:
+                if len(build_db._plate_body(lpr_plate)) < 3:
                     lpr_plate, lpr_conf = "", 0.0
             else:
                 lpr_plate, lpr_conf = "", 0.0
@@ -1787,9 +1787,17 @@ def instance_plate_pass(db_path: Path, lpr: PlateLPR, limit: int = 0) -> dict[st
                 skipped += 1
                 continue
             result = lpr.recognize(bgr)
-            plate = build_db.normalize_plate(result["plate"])
+            raw_plate = result["plate"]
             conf = result["conf"]
-            if len(plate) < 5 or conf < 0.55:
+            plate = build_db.normalize_plate(raw_plate, allow_partial=False)
+            if plate:
+                if len(plate) < 5 or conf < 0.55:
+                    plate, conf = "", 0.0
+            elif conf >= 0.70:
+                plate = build_db.normalize_plate(raw_plate, allow_partial=True)
+                if len(build_db._plate_body(plate)) < 3:
+                    plate, conf = "", 0.0
+            else:
                 plate, conf = "", 0.0
             db.execute(
                 "UPDATE vehicle_instances SET lpr_plate=?, lpr_conf=?, lpr_attempted_at=? WHERE id=?",
