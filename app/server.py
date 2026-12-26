@@ -229,7 +229,7 @@ def parks():
                       COUNT(DISTINCT vehicle_id) AS vehicles,
                       MIN(date) AS first_date, MAX(date) AS last_date
                FROM captures WHERE """ + QUARANTINE_EXCLUDE +
-            """ GROUP BY coalesce(park,'') ORDER BY park"""
+            """ GROUP BY coalesce(park,'') ORDER BY captures DESC, park"""
         ).fetchall()
     return jsonify([dict(row) for row in rows])
 
@@ -3991,7 +3991,7 @@ def open_parks():
                       COUNT(DISTINCT vehicle_id) AS vehicle_count,
                       MIN(date) AS first_date, MAX(date) AS last_date
                FROM captures WHERE """ + QUARANTINE_EXCLUDE +
-            """ GROUP BY coalesce(park,'') ORDER BY park"""
+            """ GROUP BY coalesce(park,'') ORDER BY capture_count DESC, park"""
         ).fetchall()
     return _open_ok({"items": [dict(row) for row in rows]})
 

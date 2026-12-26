@@ -1198,15 +1198,21 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         # OSD 车牌命中订单主牌即使车型误判为 suv 也不应掉到 80% 以下
         self.assertGreaterEqual(by_id[71374]["match_confidence"], 0.85)
 
-        # 前端默认勾选综合可信度开关且阈值为 80，不再展示旧版可疑照片折叠组
+        # 前端去掉顶栏可信度开关，常驻 ≥80% 过滤，单次展开仅作用于当前订单且切单自动重置
         from pathlib import Path
         import build_db
         html = (Path(__file__).resolve().parent / "templates" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="confEnabled" checked', html)
-        self.assertIn('id="confMin" min="0" max="100" step="5" value="80"', html)
-        self.assertIn("confMin: 80", html)
+        self.assertNotIn('id="confEnabled"', html)
+        self.assertNotIn('id="confMin"', html)
+        self.assertIn("confMin: 80, showAllCurrent: false", html)
+        self.assertIn("toggleShowAllCurrent", html)
         self.assertNotIn("suspectGroupHTML", html)
         self.assertNotIn("可疑照片", html)
+        # /api/parks 按照片数量从多到少排序
+        client = server.app.test_client()
+        parks = client.get("/api/parks").get_json()
+        counts = [p["captures"] for p in parks]
+        self.assertEqual(counts, sorted(counts, reverse=True))
 
         # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
         emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
