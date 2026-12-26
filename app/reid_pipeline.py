@@ -1148,9 +1148,28 @@ def reset_unplated_for_retry(
         params.append(date_from)
     sql = f"UPDATE captures SET lpr_attempted_at=NULL WHERE {' AND '.join(where)}"
     reset_count = db.execute(sql, params).rowcount
+    # 同步重置同帧副车（instance_index>0）仍为空车牌的记录，确保补跑后能触发有牌副车自动设为主车
+    inst_where = [
+        "instance_index>0",
+        "coalesce(lpr_plate,'')=''",
+        "capture_id IN (SELECT id FROM captures WHERE coalesce(park,'') NOT LIKE ?"
+        + (" AND coalesce(order_id,'')!='' AND order_id!='未关联图片'" if mode == "orders" else "")
+        + (" AND coalesce(park,'')=?" if park else "")
+        + (" AND coalesce(date,'')>=?" if date_from else "")
+        + ")",
+    ]
+    inst_params: list[Any] = [build_db.QUARANTINE_PARK_LIKE]
+    if park:
+        inst_params.append(park)
+    if date_from:
+        inst_params.append(date_from)
+    inst_reset = db.execute(
+        f"UPDATE vehicle_instances SET lpr_attempted_at=NULL WHERE {' AND '.join(inst_where)}",
+        inst_params,
+    ).rowcount
     db.commit()
     db.close()
-    return {"reset": reset_count, **stripped}
+    return {"reset": reset_count, "instances_reset": inst_reset, **stripped}
 
 
 def _apply_plate_result(
@@ -1569,12 +1588,14 @@ def _promote_instance_in_db(
 
 
 def promote_by_order_plate(db_path: Path) -> dict[str, int]:
-    """订单车牌锚定自动主车切换（在 plate_pass + instance_plate_pass 之后执行）。
+    """自动主车切换（在 plate_pass + instance_plate_pass 之后执行）。
 
-    同一帧检测到多辆车时，若当前主车（instance_index=0）未命中订单共识车牌，
-    而同帧某个候选实例（instance_index>0）的高置信车牌与订单共识车牌一致（<=1.0），
-    自动将其提升为主车并安全对调裁剪图（高置信车牌命中优先于视觉车型分类，
-    避免地磅近景大货车车头被误判为 suv/sedan/bus 而被一票否决）。
+    按两级优先级处理同帧多车（跳过人工框选 manual_box_edits）：
+    1) 订单主牌锚定：当前主车未命中订单共识车牌，而同帧候选实例（instance_index>0）
+       高置信车牌与订单共识车牌一致（<=1.0）→ 提升为主车（高置信车牌优先于视觉车型）；
+    2) 有车牌强制优先于无车牌：同帧检测到多辆车，若当前主车（instance_index=0）未识别出
+       图像车牌（且无匹配订单主牌的 OSD），而同帧其他车辆识别出了有效车牌 → 强制把有车牌
+       的那辆车（多辆有牌时优先完整标准牌、高置信、高检测分）提升为主车并安全对调裁剪图。
     """
     db = sqlite3.connect(db_path, timeout=60)
     db.isolation_level = None
@@ -1607,11 +1628,11 @@ def promote_by_order_plate(db_path: Path) -> dict[str, int]:
             consensus_type[key] = top_t
 
     candidates = db.execute(
-        """SELECT c.id, coalesce(c.park,'') AS park, c.order_id,
-                  coalesce(c.lpr_plate,'') AS cur_lpr, coalesce(c.plate_final,'') AS cur_pf
+        """SELECT c.id, coalesce(c.park,'') AS park, coalesce(c.order_id,'') AS order_id,
+                  coalesce(c.lpr_plate,'') AS cur_lpr, coalesce(c.plate_final,'') AS cur_pf,
+                  coalesce(c.osd_plate,'') AS cur_osd
            FROM captures c
-           WHERE coalesce(c.order_id,'')!='' AND c.order_id!='未关联图片'
-             AND coalesce(c.capture_status,'vehicle')!='no_vehicle'
+           WHERE coalesce(c.capture_status,'vehicle')!='no_vehicle'
              AND coalesce(c.park,'') NOT LIKE ?
              AND c.id NOT IN (SELECT capture_id FROM manual_box_edits)
              AND EXISTS (SELECT 1 FROM vehicle_instances vi
@@ -1621,16 +1642,19 @@ def promote_by_order_plate(db_path: Path) -> dict[str, int]:
         (build_db.QUARANTINE_PARK_LIKE,),
     ).fetchall()
 
-    promoted = 0
+    promoted = promoted_by_presence = 0
     for row in candidates:
-        key = (row["park"], row["order_id"])
-        cons_p = consensus_plate.get(key)
-        if not cons_p:
-            continue
-        cur_p = row["cur_lpr"] or row["cur_pf"]
-        if cur_p and build_db._plate_edit_distance(cur_p, cons_p) <= 1.0:
-            continue  # 当前主车已命中订单车牌，无需切换
-        cons_t = consensus_type.get(key, "")
+        oid = row["order_id"]
+        is_formal = bool(oid and oid != "未关联图片")
+        key = (row["park"], oid)
+        cons_p = consensus_plate.get(key) if is_formal else ""
+        cons_t = consensus_type.get(key, "") if is_formal else ""
+        cur_lpr = row["cur_lpr"]
+        cur_pf = row["cur_pf"]
+        cur_p = cur_lpr or cur_pf
+        if cons_p and cur_p and build_db._plate_edit_distance(cur_p, cons_p) <= 1.0:
+            continue  # 当前主车已命中订单主牌，无需切换
+
         insts = db.execute(
             """SELECT id, lpr_plate, coalesce(lpr_conf, 0.0) AS lpr_conf,
                       coalesce(vehicle_type,'') AS vt, coalesce(vehicle_det_score, 0.0) AS det_score
@@ -1639,36 +1663,53 @@ def promote_by_order_plate(db_path: Path) -> dict[str, int]:
                ORDER BY instance_index""",
             (row["id"],),
         ).fetchall()
+        if not insts:
+            continue
+
+        # 规则 1：优先选择命中订单共识车牌的实例
         best_inst = None
         best_rank = (99.0, 9, 0.0, 0.0)
-        for inst in insts:
-            lpr_conf = float(inst["lpr_conf"])
-            if lpr_conf < 0.75:
-                continue
-            d = build_db._plate_edit_distance(inst["lpr_plate"], cons_p)
-            if d > 1.0:
-                continue
-            type_mismatch = 1 if (cons_t and inst["vt"] and inst["vt"] != cons_t) else 0
-            # 高置信车牌命中（conf>=0.85 或去省份精确一致 d==0）优先于视觉车型分类：
-            # 地磅近景大货车车头常被误判为 suv/sedan/bus，不得用视觉车型否决实锤车牌；
-            # 仅低置信模糊匹配（conf<0.85 且 d>0）才保留车型一致性门槛。
-            if type_mismatch and lpr_conf < 0.85 and d > 0.0:
-                continue
-            rank = (d, type_mismatch, -lpr_conf, -float(inst["det_score"]))
-            if best_inst is None or rank < best_rank:
-                best_inst, best_rank = inst, rank
+        promo_tag = "订单主牌"
+        if cons_p:
+            for inst in insts:
+                lpr_conf = float(inst["lpr_conf"])
+                if lpr_conf < 0.75:
+                    continue
+                d = build_db._plate_edit_distance(inst["lpr_plate"], cons_p)
+                if d > 1.0:
+                    continue
+                type_mismatch = 1 if (cons_t and inst["vt"] and inst["vt"] != cons_t) else 0
+                if type_mismatch and lpr_conf < 0.85 and d > 0.0:
+                    continue
+                rank = (d, type_mismatch, -lpr_conf, -float(inst["det_score"]))
+                if best_inst is None or rank < best_rank:
+                    best_inst, best_rank = inst, rank
+
+        # 规则 2：同帧多车且当前主车未识别出图像车牌 -> 强制把有车牌的实例设为主车
+        # （优先完整标准车牌 -> 更高车牌置信度 -> 更高检测置信度）
+        if best_inst is None and not cur_lpr:
+            promo_tag = "有牌优先"
+            best_p_rank = (9, 0.0, 0.0)
+            for inst in insts:
+                is_full = 0 if build_db.normalize_plate(inst["lpr_plate"], allow_partial=False) else 1
+                p_rank = (is_full, -float(inst["lpr_conf"]), -float(inst["det_score"]))
+                if best_inst is None or p_rank < best_p_rank:
+                    best_inst, best_p_rank = inst, p_rank
+
         if best_inst is not None:
             if _promote_instance_in_db(db, db_path, int(row["id"]), int(best_inst["id"]), reason=""):
                 promoted += 1
+                if promo_tag == "有牌优先":
+                    promoted_by_presence += 1
                 print(
-                    f"[plate-promote] 抓拍 #{row['id']} 订单{row['order_id']} 自动切换主车 -> "
+                    f"[plate-promote/{promo_tag}] 抓拍 #{row['id']} 订单{oid or '未关联'} 自动切换主车 -> "
                     f"实例#{best_inst['id']} ({best_inst['lpr_plate']}, conf={best_inst['lpr_conf']:.2f})",
                     flush=True,
                 )
     if promoted:
         aggregate_order_attributes(db)
     db.close()
-    return {"checked": len(candidates), "promoted": promoted}
+    return {"checked": len(candidates), "promoted": promoted, "promoted_by_presence": promoted_by_presence}
 
 
 def correct_pass(

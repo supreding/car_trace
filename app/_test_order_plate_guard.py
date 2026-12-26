@@ -542,7 +542,40 @@ def test_plate_priority_over_vehicle_type() -> None:
     # 3) correct_pass：传入 None 检测器也不应尝试重检 cid（直接跳过保护）
     res_corr = reid_pipeline.correct_pass(db_path, None, None)
     assert res_corr["replaced"] == 0 and res_corr["flagged"] == 0, res_corr
-    print("[PASS] 高置信车牌优先于视觉车型（promote / correct / associate_orders 全链路）")
+
+    # 4) 两车同帧，一辆无车牌、一辆有车牌（即便订单尚无共识主牌，如 #71848）：强制将有车牌者设为主车
+    c_main2 = tmp / "crops" / "00000020.jpg"
+    c_inst2 = tmp / "crops" / "20_01.jpg"
+    c_main2.write_bytes(b"NO-PLATE-CAB")
+    c_inst2.write_bytes(b"PLATED-TRUCK-KU0123")
+    conn = sqlite3.connect(db_path)
+    cid2 = _add_cap(conn, tmp, order_id="O_NEW", stage="出磅", ts="2026-12-19 15:20:37",
+                    filename="out_71848.jpg", plate_final="", lpr_plate=None, lpr_conf=0.0, vtype="truck")
+    conn.execute("UPDATE captures SET vehicle_crop_path=?, vehicle_box=? WHERE id=?",
+                 ("crops/00000020.jpg", json.dumps([769, 0, 1462, 823]), cid2))
+    conn.execute(
+        """INSERT INTO vehicle_instances
+           (capture_id, instance_index, crop_path, vehicle_box, vehicle_det_score,
+            vehicle_color, vehicle_type, lpr_plate, lpr_conf)
+           VALUES (?, 0, 'crops/00000020.jpg', ?, 0.99, 'red', 'truck', NULL, 0.0)""",
+        (cid2, json.dumps([769, 0, 1462, 823])),
+    )
+    conn.execute(
+        """INSERT INTO vehicle_instances
+           (capture_id, instance_index, crop_path, vehicle_box, vehicle_det_score,
+            vehicle_color, vehicle_type, lpr_plate, lpr_conf)
+           VALUES (?, 1, 'crops/20_01.jpg', ?, 0.94, 'red', 'truck', '皖KU0123', 1.0)""",
+        (cid2, json.dumps([71, 0, 910, 605])),
+    )
+    conn.commit()
+    conn.close()
+    res2 = reid_pipeline.promote_by_order_plate(db_path)
+    assert res2["promoted"] == 1 and res2["promoted_by_presence"] == 1, res2
+    assert c_main2.read_bytes() == b"PLATED-TRUCK-KU0123"
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT lpr_plate, plate_final FROM captures WHERE id=?", (cid2,)).fetchone() == ("皖KU0123", "皖KU0123")
+    conn.close()
+    print("[PASS] 高置信车牌优先于视觉车型 + 同帧一有牌一无牌强制将有牌车设为主车")
 
 
 def test_reset_unplated_for_retry_no_type_filter() -> None:
