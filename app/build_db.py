@@ -143,6 +143,8 @@ _PLATE_PARTIAL_NOPROV_RE = re.compile(
 )
 # 常见非车牌设备编号/车型型号前缀（避免 allow_partial 误把 DMC01 / CA4250 当车牌）
 _NON_PLATE_NOISE_RE = re.compile(r"^(?:DMC|DMR|CAM|CK\d|J6P|CA\d{4}|FAW)")
+# 常见纯数字非车牌噪声（年份 2010~2039、常见视频分辨率、全零/400热线前缀）
+_NON_PLATE_NUM_RE = re.compile(r"^(?:20[1-3]\d|1080|1264|1440|1920|2560|0{4,}|400\d*)$")
 
 
 def normalize_plate(value: str | None, allow_partial: bool = False) -> str:
@@ -167,8 +169,11 @@ def normalize_plate(value: str | None, allow_partial: bool = False) -> str:
                 continue
             if sum(ch.isdigit() for ch in body) < 2:
                 continue
+            # 无省份纯数字：允许 4~6 位挂车下半行纯数字牌（如 9736、97361），
+            # 仅拦截 3 位纯数字（如栏板高 550）及年份/分辨率噪声（如 2026、1920）
             if not has_prov and not any("A" <= ch <= "Z" for ch in body):
-                continue
+                if len(body) < 4 or len(body) > 6 or _NON_PLATE_NUM_RE.match(body):
+                    continue
             if _NON_PLATE_NOISE_RE.match(body):
                 continue
             return cand

@@ -232,8 +232,15 @@ def test_fuzzy_plate_matching_rules() -> None:
     assert build_db.normalize_plate("SY52挂", allow_partial=True) == "SY52"
     assert build_db.normalize_plate("K52", allow_partial=True) == "K52"
     assert build_db.normalize_plate("皖K52", allow_partial=True) == "皖K52"
+    # 挂车尾下半行纯数字（如 #71031 的 皖F/9736挂 -> 9736 / 97361）必须保留，同时拦截年份/分辨率/3位纯数字
+    assert build_db.normalize_plate("9736挂", allow_partial=True) == "9736"
+    assert build_db.normalize_plate("97361", allow_partial=True) == "97361"
+    assert build_db._plate_edit_distance("9736", "97361") <= 1.0
+    assert build_db._plate_edit_distance("9736", "皖F9736") <= 1.0
     assert build_db.normalize_plate("皖A8", allow_partial=True) == ""
     assert build_db.normalize_plate("2026", allow_partial=True) == ""
+    assert build_db.normalize_plate("1920", allow_partial=True) == ""
+    assert build_db.normalize_plate("550", allow_partial=True) == ""
     # 噪声型号不得误当残缺车牌
     for noise in ("DMC01", "DMR02", "J6P", "CA4250", "FAW123", "CAM01", "CK01"):
         assert build_db.normalize_plate(noise, allow_partial=True) == "", f"噪声被误收: {noise}"
