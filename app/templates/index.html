@@ -800,6 +800,10 @@
     function toast(msg) {const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 2200)}
     function hmsOf(v) {const m = String(v || "").match(/(\d{2}:\d{2}:\d{2})$/); return m ? m[1] : ""}
     function dateOf(v) {return String(v || "").slice(0, 10)}
+    const LOOSE_ORDER_ID = "未关联图片";
+    const LOOSE_ORDER_LABEL = "与订单无关车辆";
+    function orderTitle(oid) {return (!oid || oid === LOOSE_ORDER_ID) ? LOOSE_ORDER_LABEL : `订单 ${oid}`}
+    function orderDisplay(oid) {return oid === LOOSE_ORDER_ID ? LOOSE_ORDER_LABEL : (oid || "—")}
     const stageColor = {"入磅": "blue", "出磅": "green", "抓拍": "purple", "质检": "amber"};
     // 订单进度状态徽章配色：入磅/出磅称重作业用绿（进行中），等待用琥珀，
     // 大门进出用蓝，卸货紫，大门出为终态用默认灰弱化
@@ -895,12 +899,12 @@
         return `<div class="side-item" data-key="v${it.vehicle_id}">${img}<div style="min-width:0"><div class="t">${t} ${parkTag}</div><div class="s">${s}</div>
       <div class="s">${esc((it.first_seen || "").slice(5, 16))} ~ ${esc((it.last_seen || "").slice(11, 19))}</div></div></div>`;
       }
-      const t = `订单 ${it.order_id}`;
+      const t = orderTitle(it.order_id);
       const s = [it.plate ? `车牌 ${esc(it.plate)}` : "", `${it.count}张`, it.date_span > 1 ? `跨${it.date_span}天` : "",
       esc(COLOR_CN[it.vehicle_color] || it.vehicle_color || ""), esc(TYPE_CN[it.vehicle_type] || it.vehicle_type || "")]
         .filter(Boolean).join(" · ");
       const start = esc((it.order_time || it.first_seen || "").slice(0, 16));
-      return `<div class="side-item" data-key="o${esc(it.order_id)}">${img}<div style="min-width:0"><div class="t">${t} ${parkTag}</div><div class="s">${s}</div>
+      return `<div class="side-item" data-key="o${esc(it.order_id)}">${img}<div style="min-width:0"><div class="t">${esc(t)} ${parkTag}</div><div class="s">${s}</div>
     <div class="s">${start}起</div></div></div>`;
     }
 
@@ -929,7 +933,7 @@
       state.active = it;
       markActive((state.tab === "vehicle" ? "v" : "o") + (state.tab === "vehicle" ? it.vehicle_id : it.order_id));
       if (state.tab === "vehicle") await showVehicle(it.vehicle_id);
-      else await showOrder(it.order_id);
+      else await showOrder(it.order_id, it.park);
     }
 
     /* ---------------- 主区时间线 ---------------- */
@@ -981,7 +985,7 @@
     <div class="tl-img">${imgTag(x)}</div>
     <div class="tl-body"><div class="row1">${badges}</div>
       <div class="meta">
-        <span>订单号</span><b><a href="javascript:void 0" onclick="gotoOrder('${esc(x.order_id || "")}')">${esc(x.order_id || "—")}</a></b>
+        <span>订单号</span><b><a href="javascript:void 0" onclick="gotoOrder('${esc(x.order_id || "")}')">${esc(orderDisplay(x.order_id))}</a></b>
         ${multiPark ? `<span>园区</span><b>${esc(x.park || "未标注园区")}</b>` : ""}
         <span>阶段/摄像头</span><b>${esc(x.camera_key || "—")}</b>
         <span>识别车牌</span><b>${esc(plateSummary)}</b>
@@ -1312,7 +1316,7 @@
        空 order_id 的抓拍视为未归单，各自单独成组，用警示色置顶提醒补录；
        订单组保持轨迹时间顺序。 */
     function groupedTimelineHTML(rows) {
-      const LOOSE = "未关联图片";
+      const LOOSE = LOOSE_ORDER_ID;
       const groups = [];
       const indexOf = new Map();
       for (const x of rows) {
@@ -1327,7 +1331,7 @@
         const span = times.length ? `${times[0].slice(5, 16)} ~ ${times[times.length - 1].slice(11, 19)}` : "";
         const dates = new Set(g.items.map(x => x.date)).size;
         const meta = [`${g.items.length} 张`, dates > 1 ? `跨${dates}个日期` : "", span].filter(Boolean).join(" · ");
-        const label = g.order_id ? `订单 ${esc(g.order_id)}` : `⚠ 未关联图片 · 抓拍 #${g.items[0].id}`;
+        const label = g.order_id ? `订单 ${esc(g.order_id)}` : `⚠ ${LOOSE_ORDER_LABEL} · 抓拍 #${g.items[0].id}`;
         const groupClass = g.order_id ? "ord-group" : "ord-group no-order";
         const gotoBtn = g.order_id
           ? `<button class="rowbtn" onclick="event.stopPropagation(); gotoOrder('${esc(g.order_id)}')">查看订单完整轨迹</button>` : "";
@@ -1364,7 +1368,7 @@
         const render = () => {
           const {shown, hidden} = applyConfFilter(rows);
           mainHead(`车辆 #${vid}`,
-            `${shown.length}${hidden && !state.showAllCurrent ? `/${rows.length}` : ""} 张 · ${esc(it.plate || "无车牌")} · 订单 ${esc(it.order_ids || it.order_id || "—")}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
+            `${shown.length}${hidden && !state.showAllCurrent ? `/${rows.length}` : ""} 张 · ${esc(it.plate || "无车牌")} · 订单 ${esc(String(it.order_ids || it.order_id || "—").replaceAll(LOOSE_ORDER_ID, LOOSE_ORDER_LABEL))}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
             null, `<button onclick="setAllGroups(true)">展开全部</button><button onclick="setAllGroups(false)">收起全部</button>`);
           $("tl").innerHTML = confBannerHTML(hidden) + (shown.length ? groupedTimelineHTML(shown) : `<div class="empty">${hidden ? "当前没有达标抓拍，可点击上方「显示全部」查看" : "没有抓拍"}</div>`);
         };
@@ -1377,12 +1381,14 @@
       state.showAllCurrent = false;
       state.reload = () => showOrder(oid, park);
       try {
-        const data = await api(`/api/order/${encodeURIComponent(oid)}${parkQ2()}`);
+        const effPark = park || state.park || "";
+        const pq = effPark ? `?park=${encodeURIComponent(effPark)}` : "";
+        const data = await api(`/api/order/${encodeURIComponent(oid)}${pq}`);
         const items = data.items || [];
         const parkLabel = data.park || items[0]?.park || "";
         const render = () => {
           const {shown, hidden} = applyConfFilter(items);
-          mainHead(`订单 ${esc(oid)}`,
+          mainHead(esc(orderTitle(oid)),
             `${shown.length}${hidden && !state.showAllCurrent ? `/${items.length}` : ""} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")}${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}`, data.attributes);
           let html = confBannerHTML(hidden);
           html += shown.length ? shown.map(tlRow).join("") : `<div class="empty">${hidden ? "当前没有达标抓拍，可点击上方「显示全部」查看" : "没有抓拍"}</div>`;
