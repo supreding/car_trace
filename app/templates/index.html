@@ -899,6 +899,9 @@
         return `<div class="side-item" data-key="v${it.vehicle_id}">${img}<div style="min-width:0"><div class="t">${t} ${parkTag}</div><div class="s">${s}</div>
       <div class="s">${esc((it.first_seen || "").slice(5, 16))} ~ ${esc((it.last_seen || "").slice(11, 19))}</div></div></div>`;
       }
+      if (it.order_id === LOOSE_ORDER_ID) {
+        return `<div class="side-item" data-key="o${esc(it.order_id)}">${img}<div style="min-width:0;display:flex;align-items:center"><div class="t">${esc(LOOSE_ORDER_LABEL)} ${parkTag}</div></div></div>`;
+      }
       const t = orderTitle(it.order_id);
       const s = [it.plate ? `车牌 ${esc(it.plate)}` : "", `${it.count}张`, it.date_span > 1 ? `跨${it.date_span}天` : "",
       esc(COLOR_CN[it.vehicle_color] || it.vehicle_color || ""), esc(TYPE_CN[it.vehicle_type] || it.vehicle_type || "")]
@@ -1386,7 +1389,14 @@
         const data = await api(`/api/order/${encodeURIComponent(oid)}${pq}`);
         const items = data.items || [];
         const parkLabel = data.park || items[0]?.park || "";
+        const isLooseOrder = oid === LOOSE_ORDER_ID;
         const render = () => {
+          if (isLooseOrder) {
+            // 「与订单无关车辆」不做综合可信度屏蔽，标题区也不展示张数/跨天/属性投票
+            mainHead(esc(LOOSE_ORDER_LABEL), multiPark ? esc(parkLabel || "未标注园区") : "", null);
+            $("tl").innerHTML = items.length ? items.map(tlRow).join("") : '<div class="empty">没有抓拍</div>';
+            return;
+          }
           const {shown, hidden} = applyConfFilter(items);
           mainHead(esc(orderTitle(oid)),
             `${shown.length}${hidden && !state.showAllCurrent ? `/${items.length}` : ""} 张 · 车牌 ${esc(data.plate || "—")} · 发生时间 ${esc(data.order_time || "—")}${data.progress_status ? ` · 最后事件 ${esc(data.last_event_time || "—")}（${esc(data.last_stage || "—")}）` : ""}${multiPark ? ` · ${esc(parkLabel || "未标注园区")}` : ""}`, data.attributes);
