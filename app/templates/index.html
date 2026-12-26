@@ -765,8 +765,8 @@
 
   <div class="toolbar">
     <div class="tabs">
-      <button id="tabVehicle" class="active" onclick="switchTab('vehicle')">车辆</button>
-      <button id="tabOrder" onclick="switchTab('order')">订单</button>
+      <button id="tabVehicle" onclick="switchTab('vehicle')">车辆</button>
+      <button id="tabOrder" class="active" onclick="switchTab('order')">订单</button>
     </div>
     <select id="parkSel" title="园区筛选：车辆轨迹按园区隔离，不会跨园区追踪"></select>
     <input type="text" id="plateInput" placeholder="车牌搜索，如 KDV691">
@@ -824,7 +824,7 @@
     const TYPE_CN = {sedan: "轿车", suv: "SUV", van: "厢式车", hatchback: "两厢车", mpv: "MPV", pickup: "皮卡", bus: "客车", truck: "货车", estate: "旅行车"};
 
     const state = {
-      tab: "vehicle", dateFrom: "", dateTo: "", park: "", items: [], active: null,
+      tab: "order", dateFrom: "", dateTo: "", park: "", items: [], active: null,
       confEnabled: true, confMin: 80, lastView: null
     };
     let multiPark = false; // 系统内是否多于一个园区（决定是否显示园区标签）
@@ -1564,7 +1564,7 @@
         $("dateFrom").onchange = onDateRangeChange;
         $("dateTo").onchange = onDateRangeChange;
         await loadSidebar();
-        // 默认选中第一辆车
+        // 默认选中第一个订单
         if (state.items.length) await selectItem(state.items[0]);
       } catch (e) {
         $("statChips").innerHTML = `<span class="chip">数据库暂不可用：${esc(e.message)}</span>`;
