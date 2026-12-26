@@ -954,6 +954,7 @@
 
     /* ---------------- 主区时间线 ---------------- */
     function tlRow(x) {
+      const isForcedStage = x.stage === "入磅" || x.stage === "出磅" || x.stage === "质检";
       const badges = [
         // 拍摄时刻的车辆进度状态（按本单截至该张照片的事件推导），排最前
         statusBadge(x.progress_status, null, null, x.progress_assumed, x.progress_note, x.progress_minutes),
@@ -963,11 +964,9 @@
           : (x.match_confidence >= 0.9
             ? `<span class="badge green" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`
             : `<span class="badge blue" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`)) : "",
-        x.capture_status === "no_vehicle" && x.stage !== "人脸" ? '<span class="badge red">未检测到车辆</span>' : "",
         x.detection_count > 1 ? `<span class="badge amber">多目标 ${x.detection_count}</span>` : "",
-        x.extra_vehicles > 0 ? `<span class="badge purple">同帧另有 ${x.extra_vehicles} 辆车</span>` : "",
         x.vehicle_det_score != null ? (x.vehicle_det_score < 0.8
-          ? `<span class="badge amber">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%（低）</span>`
+          ? (isForcedStage ? "" : `<span class="badge amber">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%（低）</span>`)
           : `<span class="badge green">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%</span>`) : "",
         x.ocr_status && x.ocr_status !== "ok" ? '<span class="badge amber">时间不确定</span>' : "",
         (x.status_reason || "").includes("待人工复核") ? '<span class="badge red">属性冲突待复核</span>' : "",
