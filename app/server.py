@@ -1356,9 +1356,11 @@ def _score_item_match_confidence(
     """计算单张抓拍归属于当前订单的综合可信度 (0~1)，返回 (score, reason, exempt)。
 
     - 人脸照：不参与车辆可信度打分，exempt=True（前端始终保留）。
+    - 同帧检测到两辆车及以上且主车、OSD 与同帧其他车辆均未识别出车牌：
+      无论环节一律拉低综合可信度（0.30，exempt=False），默认阈值折叠隐藏。
     - 过磅/质检人工环节（入磅/出磅/质检）：
       若明确识别出与订单主车牌不同的车牌（如挂车尾 SY52 / 旁车异牌），拉低综合可信度
-      （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（匹配主牌或未识别车牌）
+      （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（匹配主牌或单车无牌）
       免置信度（exempt=True）始终保留。
     - 非人脸未检测到车辆（capture_status='no_vehicle'）：
       若车牌（plate_final / lpr_plate / osd_plate）已明确匹配订单主牌，拉高至高可信
@@ -1401,6 +1403,22 @@ def _score_item_match_confidence(
                if (op and main_plate) else None)
     vt = item.get("vehicle_type") or ""
     type_conflict = bool(vt and main_type and vt != main_type)
+
+    # 同帧存在两辆及以上车辆，且主车、OSD 与同帧其他车辆均未识别出车牌：
+    # 存在严重重叠/遮挡/错选框风险，一律拉低综合可信度（允许默认阈值折叠）。
+    extra_plates = (item.get("extra_plates") or "").strip()
+    has_multi_vehicles = (
+        int(item.get("detection_count") or 0) >= 2
+        or int(item.get("extra_vehicles") or 0) >= 1
+    )
+    if (
+        (item.get("capture_status") or "vehicle") != "no_vehicle"
+        and has_multi_vehicles
+        and not pf
+        and not op
+        and not extra_plates
+    ):
+        return 0.30, "同帧多车且均未识别出车牌", False
 
     if stage in ("入磅", "出磅", "质检"):
         # 明确识别出与订单主牌不同的车牌（如 109012612140006 中主牌 皖KM6606 下的 SY52/SY526/SY527）：
