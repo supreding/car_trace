@@ -1616,13 +1616,12 @@ def orders():
           ON oa.order_id=c.order_id AND coalesce(oa.park,'')=coalesce(c.park,'')
         WHERE {' AND '.join(where)}
         GROUP BY coalesce(c.park,''), c.order_id
-        -- 订单列表排序：人脸/未检测到车辆占比高的沉底；有效车辆裁剪多、
-        -- 属性置信度高的排前面（实施文档第 12 步的可读性要求）。
+        -- 订单列表按发生时间倒序排列（最新订单排最前，未关联图片桶置底）；
+        -- 无有效抓拍时间时回退订单最大日期，同时间按订单号倒序兜底。
         ORDER BY
-          SUM(CASE WHEN c.capture_status='no_vehicle' THEN 1 ELSE 0 END) * 1.0 / COUNT(*) ASC,
-          SUM(CASE WHEN coalesce(c.vehicle_crop_path,'')!='' THEN 1 ELSE 0 END) DESC,
-          COALESCE(MAX(oa.vehicle_color_conf),0) + COALESCE(MAX(oa.vehicle_type_conf),0) DESC,
-          c.order_id LIMIT ?
+          CASE WHEN c.order_id='未关联图片' THEN 1 ELSE 0 END ASC,
+          COALESCE(MIN(NULLIF(c.capture_time, '')), MAX(c.date) || ' 00:00:00') DESC,
+          c.order_id DESC LIMIT ?
     """
     parameters.append(limit)
     with closing(get_db()) as db:

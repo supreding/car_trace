@@ -1167,12 +1167,14 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
             return
         ds = sorted(d["date"] for d in dates_res if d.get("date"))
         d1, d2 = ds[0], ds[min(2, len(ds) - 1)]
-        # 正序区间查询 /api/orders
+        # 正序区间查询 /api/orders，且返回结果按发生时间倒序排列（未关联图片置底）
         orders = client.get(f"/api/orders?date_from={d1}&date_to={d2}&limit=500").get_json()
         self.assertTrue(len(orders) > 0)
         for o in orders:
             odates = [x for x in (o.get("dates") or "").split(",") if x]
             self.assertTrue(all(d1 <= d <= d2 for d in odates), f"订单日期越界: {odates} not in [{d1},{d2}]")
+        real_times = [o["order_time"] for o in orders if o.get("order_id") != "未关联图片" and o.get("order_time")]
+        self.assertEqual(real_times, sorted(real_times, reverse=True), "订单列表未按发生时间倒序排列")
         # 倒序自动交换应返回同等结果数
         orders_rev = client.get(f"/api/orders?date_from={d2}&date_to={d1}&limit=500").get_json()
         self.assertEqual(len(orders), len(orders_rev))
