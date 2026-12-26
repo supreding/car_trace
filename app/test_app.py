@@ -1108,24 +1108,47 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_time": "2026-12-18 08:10:00", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "皖KU0123", "vehicle_det_score": 0.36,
              "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
-            # 人脸照（始终保留）与非人脸无车照（0.0 被隐藏）
+            # 人脸照（始终保留）、入磅漏检照（免置信度始终保留）、
+            # 未检出车辆但车牌命中订单主牌的抓拍（如 #72241 鲁WYL887 -> 拉高置信度不被拦截）、
+            # 以及真正无车无牌照（0.0 被隐藏）
             {"id": 71370, "order_id": "ORD_MIX", "park": "P1", "stage": "人脸",
              "capture_time": "2026-12-18 09:00:00", "osd_camera": "",
              "capture_status": "no_vehicle", "plate_final": ""},
             {"id": 71371, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
              "capture_time": "2026-12-18 09:05:00", "osd_camera": "",
              "capture_status": "no_vehicle", "plate_final": ""},
+            {"id": 71372, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 09:45:00", "osd_camera": "大门抓拍出",
+             "capture_status": "no_vehicle", "plate_final": "皖KU0123", "osd_plate": "皖KU0123"},
+            {"id": 71373, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:40:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": ""},
+            {"id": 71374, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 08:05:00", "osd_camera": "大门抓拍进",
+             "capture_status": "vehicle", "plate_final": "", "osd_plate": "皖KU0123",
+             "vehicle_det_score": 0.60, "vehicle_type": "suv"},
         ]
         server.attach_match_confidence(items, db=None)
         by_id = {x["id"]: x for x in items}
         self.assertLess(by_id[71334]["match_confidence"], 0.70)
         self.assertLess(by_id[71335]["match_confidence"], 0.70)
         self.assertGreaterEqual(by_id[71368]["match_confidence"], 0.90)
-        self.assertGreaterEqual(by_id[71369]["match_confidence"], 0.90)
+        # 入磅/出磅/质检人工环节免置信度、始终保留
+        self.assertTrue(by_id[71369]["match_confidence_exempt"])
+        self.assertIsNone(by_id[71369]["match_confidence"])
+        self.assertTrue(by_id[71373]["match_confidence_exempt"])
+        self.assertIsNone(by_id[71373]["match_confidence"])
+        # 人脸始终保留
         self.assertTrue(by_id[71370]["match_confidence_exempt"])
         self.assertIsNone(by_id[71370]["match_confidence"])
+        # 无车无牌照仍为 0.0 被隐藏
         self.assertEqual(by_id[71371]["match_confidence"], 0.0)
         self.assertFalse(by_id[71371]["match_confidence_exempt"])
+        # 未检测到车辆但车牌已确认命中订单主牌：置信度拉高至 >= 0.90 不被拦截
+        self.assertGreaterEqual(by_id[71372]["match_confidence"], 0.90)
+        self.assertFalse(by_id[71372]["match_confidence_exempt"])
+        # OSD 车牌命中订单主牌即使车型误判为 suv 也不应掉到 80% 以下
+        self.assertGreaterEqual(by_id[71374]["match_confidence"], 0.85)
 
         # 前端默认勾选综合可信度开关且阈值为 80，不再展示旧版可疑照片折叠组
         from pathlib import Path

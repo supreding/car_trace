@@ -2523,30 +2523,63 @@ def associate_orders(conn: sqlite3.Connection) -> dict[str, int]:
 
     # ---- 7) 车型一致性拆分：车辆组内车型与主体车型不符的帧拆出轨迹 ----
     # 主体车型 = 组内非空车型的多数投票。颜色不参与判定（红色货车从车尾
-    # 拍，货箱常被读成 white/truck）。拆出的帧保留在订单时间线里（沉底
-    # 由排序保证），但不再属于该车辆轨迹，等待人工复核。
+    # 拍，货箱常被读成 white/truck）。
+    # 车牌优先保护：当前帧车牌（plate_final 或高置信 lpr_plate>=0.85）已与该
+    # 车辆组主牌一致（去省份距离 <=1.0）时，绝不因近景/角度导致的视觉车型抖动
+    # （如货车车头判成 suv/bus，小车在 suv/sedan/hatchback 间抖动）误踢出轨迹，
+    # 并清理此前遗留的"选框车型不符"状态标记。
     type_split = 0
-    for vid, dom_type in conn.execute(
-        """SELECT c.vehicle_id, c.vehicle_type FROM captures c
-           WHERE c.vehicle_id IS NOT NULL AND c.vehicle_type IS NOT NULL
-             AND coalesce(c.capture_status,'vehicle')!='no_vehicle'
-           GROUP BY c.vehicle_id, c.vehicle_type
-           HAVING COUNT(*) = (
-             SELECT MAX(cnt) FROM (
-               SELECT COUNT(*) AS cnt FROM captures c2
-               WHERE c2.vehicle_id = c.vehicle_id
-                 AND coalesce(c2.capture_status,'vehicle')!='no_vehicle'
-               GROUP BY c2.vehicle_type))"""
-    ):
-        n = conn.execute(
-            """UPDATE captures SET vehicle_id=NULL,
-                      status_reason='选框车型(' || coalesce(vehicle_type,'?') ||
-                      ')与车辆主体车型(' || ? || ')不符，已拆出待人工复核'
-               WHERE vehicle_id=? AND vehicle_type IS NOT NULL AND vehicle_type!=?
-                 AND coalesce(capture_status,'vehicle')!='no_vehicle'""",
-            (dom_type, vid, dom_type),
-        ).rowcount
-        type_split += n
+    # 清理上一轮车型拆分遗留的状态标记，保证本轮重算完全幂等（不再残留已恢复帧的红标）
+    conn.execute(
+        """UPDATE captures SET status_reason=''
+           WHERE vehicle_id IS NOT NULL
+             AND status_reason LIKE '选框车型(%与车辆主体车型%不符%'"""
+    )
+    vid_type_votes: dict[int, Counter] = defaultdict(Counter)
+    vid_plate_votes: dict[int, Counter] = defaultdict(Counter)
+    vid_members: dict[int, list[tuple]] = defaultdict(list)
+    for row in conn.execute(
+        """SELECT id, vehicle_id, vehicle_type, coalesce(plate_final,''),
+                  coalesce(lpr_plate,''), coalesce(lpr_conf, 0.0),
+                  coalesce(status_reason,'')
+           FROM captures
+           WHERE vehicle_id IS NOT NULL
+             AND coalesce(capture_status,'vehicle')!='no_vehicle'"""
+    ).fetchall():
+        cid, vid, vtype, pf, lp, lconf, sreason = row
+        vid_members[vid].append(row)
+        if vtype:
+            vid_type_votes[vid][vtype] += 1
+        if pf:
+            vid_plate_votes[vid][pf] += 1
+    for vid, members_in_vid in vid_members.items():
+        tv = vid_type_votes.get(vid)
+        if not tv:
+            continue
+        top_types = tv.most_common(2)
+        if len(top_types) >= 2 and top_types[0][1] == top_types[1][1]:
+            continue  # 组内车型平票时不硬拆
+        dom_type = top_types[0][0]
+        dom_plate = dominant.get(vid) or ""
+        if not dom_plate and vid_plate_votes.get(vid):
+            dom_plate, _ = _order_plate_profile(vid_plate_votes[vid])
+        for cid, _vid, vtype, pf, lp, lconf, sreason in members_in_vid:
+            plate_ok = False
+            if dom_plate:
+                if pf and _plate_edit_distance(pf, dom_plate) <= 1.0:
+                    plate_ok = True
+                elif lp and float(lconf or 0.0) >= 0.85 and _plate_edit_distance(lp, dom_plate) <= 1.0:
+                    plate_ok = True
+            if not vtype or vtype == dom_type or plate_ok:
+                continue
+            conn.execute(
+                """UPDATE captures SET vehicle_id=NULL,
+                          status_reason='选框车型(' || coalesce(vehicle_type,'?') ||
+                          ')与车辆主体车型(' || ? || ')不符，已拆出待人工复核'
+                   WHERE id=?""",
+                (dom_type, cid),
+            )
+            type_split += 1
     conn.commit()
 
     # ---- 8) 应用人工移动决定（人工意志优先于自动聚类）----

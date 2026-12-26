@@ -777,7 +777,7 @@
       <input type="date" id="dateTo" aria-label="结束日期">
       <button type="button" id="dateClear" class="date-clear" onclick="clearDateRange()" title="清空日期，查看全部">全部</button>
     </div>
-    <label class="conf-filter" id="confFilterWrap" title="按综合归属可信度（结合车牌、过磅/质检权威环节、方向时序、检测置信度与外观相似度）过滤低可信或无关抓拍；人脸照始终保留，其他未检测到车辆照片自动隐藏">
+    <label class="conf-filter" id="confFilterWrap" title="按综合归属可信度（结合车牌、方向时序、检测置信度与外观相似度）过滤低可信或无关抓拍；人脸及入磅/出磅/质检人工环节始终保留，其他无车牌的未检测到车辆照片自动隐藏">
       <input type="checkbox" id="confEnabled" checked>
       <span>综合可信度 ≥</span>
       <input type="number" id="confMin" min="0" max="100" step="5" value="80" aria-label="最低综合可信度百分比">
@@ -835,18 +835,19 @@
       const shown = [];
       let hidden = 0;
       for (const x of rows) {
-        // 仅保留人脸照；其他未检测到车辆的照片直接隐藏
+        // 人脸及入磅/出磅/质检人工环节免置信度，始终保留
         if (x.match_confidence_exempt || x.stage === "人脸") {
           shown.push(x);
           continue;
         }
-        if (x.capture_status === "no_vehicle") {
+        const score = x.match_confidence != null
+          ? Number(x.match_confidence)
+          : (x.capture_status === "no_vehicle" ? 0 : (x.vehicle_det_score != null ? Number(x.vehicle_det_score) : 0));
+        // 未检测到车辆但车牌已确认命中订单主牌时（score>0）按可信度放行，不再一刀切拦截
+        if (x.capture_status === "no_vehicle" && score <= 0) {
           hidden++;
           continue;
         }
-        const score = x.match_confidence != null
-          ? Number(x.match_confidence)
-          : (x.vehicle_det_score != null ? Number(x.vehicle_det_score) : 0);
         if (score + 1e-9 >= threshold) shown.push(x);
         else hidden++;
       }
@@ -855,7 +856,7 @@
 
     function confBannerHTML(hidden) {
       if (!hidden) return "";
-      return `<div class="conf-banner"><span>已按「综合可信度 ≥ ${esc(state.confMin)}%」隐藏 <b>${hidden}</b> 张低可信/无关或无车抓拍（人脸照始终保留）</span><button type="button" class="rowbtn" onclick="disableConfFilter()">显示全部</button></div>`;
+      return `<div class="conf-banner"><span>已按「综合可信度 ≥ ${esc(state.confMin)}%」隐藏 <b>${hidden}</b> 张低可信/无关或无车抓拍（人脸及过磅/质检照始终保留）</span><button type="button" class="rowbtn" onclick="disableConfFilter()">显示全部</button></div>`;
     }
 
     function syncConfUI() {
@@ -957,7 +958,7 @@
         // 拍摄时刻的车辆进度状态（按本单截至该张照片的事件推导），排最前
         statusBadge(x.progress_status, null, null, x.progress_assumed, x.progress_note, x.progress_minutes),
         x.stage ? `<span class="badge ${stageColor[x.stage] || ""}">${esc(x.stage)}</span>` : "",
-        x.match_confidence != null && x.stage !== "人脸" ? (x.match_confidence < 0.8
+        x.match_confidence != null && !x.match_confidence_exempt && x.stage !== "人脸" ? (x.match_confidence < 0.8
           ? `<span class="badge red" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%（低）</span>`
           : (x.match_confidence >= 0.9
             ? `<span class="badge green" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`

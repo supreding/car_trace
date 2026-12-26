@@ -434,6 +434,82 @@ def test_process_missing_skips_missing_files_without_clobbering_ok() -> None:
     print("[PASS] 磁盘缺失文件跳过不覆写已有 ocr_status='ok' 且空批提前返回")
 
 
+def test_plate_priority_over_vehicle_type() -> None:
+    """复现真实 #5828（109012612020002）全链路：
+    1) promote_by_order_plate：近景货车车头被属性模型误判为 suv，但 LPR 以 1.0 命中订单主牌
+       皖K9H528 时，必须提升为主车，不得被 cons_t='truck' 一票否决；
+    2) correct_pass：提升后的主车框已高置信命中订单主牌，不得因 suv!=truck 换回旁车或拆出；
+    3) associate_orders 第 7 步：车牌与组主牌一致的帧免于按车型拆出，同时无牌异车型仍正常拆出。"""
+    import json
+    import reid_pipeline
+
+    tmp = Path(tempfile.mkdtemp())
+    db_path = tmp / "plate_prio.db"
+    conn = sqlite3.connect(db_path)
+    build_db.ensure_schema(conn)
+    c_main = tmp / "crops" / "00000010.jpg"
+    c_inst = tmp / "crops" / "10_01.jpg"
+    c_main.parent.mkdir(parents=True, exist_ok=True)
+    c_main.write_bytes(b"SIDE-TRUCK-KS3265")
+    c_inst.write_bytes(b"MAIN-TRUCK-K9H528-AS-SUV")
+
+    # 订单 3 帧参考确认主车为 皖K9H528 / truck
+    for idx in (1, 2, 3):
+        _add_cap(conn, tmp, order_id="O_528", stage="入磅", ts=f"2026-12-02 08:28:1{idx}",
+                 filename=f"in{idx}.jpg", plate_final="皖K9H528", lpr_plate="皖K9H528",
+                 lpr_conf=0.999, vtype="truck")
+    # 模拟 #5828：主车错选了旁边红车 皖KS3265(truck)，instance_1 才是正主 皖K9H528(conf=1.0, 误判为 suv)
+    cid = _add_cap(conn, tmp, order_id="O_528", stage="出磅", ts="2026-12-02 10:55:55",
+                   filename="out_5828.jpg", plate_final="皖KS3265", lpr_plate="皖KS3265",
+                   lpr_conf=0.9999, vtype="truck")
+    conn.execute("UPDATE captures SET vehicle_crop_path=?, vehicle_box=? WHERE id=?",
+                 ("crops/00000010.jpg", json.dumps([1465, 0, 2206, 1074]), cid))
+    conn.execute(
+        """INSERT INTO vehicle_instances
+           (capture_id, instance_index, crop_path, vehicle_box, vehicle_det_score,
+            vehicle_color, vehicle_type, lpr_plate, lpr_conf)
+           VALUES (?, 0, 'crops/00000010.jpg', ?, 0.97, 'red', 'truck', '皖KS3265', 0.9999)""",
+        (cid, json.dumps([1465, 0, 2206, 1074])),
+    )
+    conn.execute(
+        """INSERT INTO vehicle_instances
+           (capture_id, instance_index, crop_path, vehicle_box, vehicle_det_score,
+            vehicle_color, vehicle_type, lpr_plate, lpr_conf)
+           VALUES (?, 1, 'crops/10_01.jpg', ?, 0.94, 'black', 'suv', '皖K9H528', 1.0)""",
+        (cid, json.dumps([100, 0, 1500, 1000])),
+    )
+    # 同单另加一张无车牌且车型为 sedan 的误检帧 -> 第 7 步仍应正常拆出
+    cid_bad = _add_cap(conn, tmp, order_id="O_528", stage="抓拍", ts="2026-12-02 10:50:00",
+                       filename="bad_sedan.jpg", plate_final="", vtype="sedan")
+    conn.commit()
+    conn.close()
+
+    # 1) promote_by_order_plate 必须突破 suv!=truck 限制把 皖K9H528 切上来
+    res = reid_pipeline.promote_by_order_plate(db_path)
+    assert res["promoted"] == 1, f"高置信实锤车牌不应被视觉车型 suv 拦截: {res}"
+    assert c_main.read_bytes() == b"MAIN-TRUCK-K9H528-AS-SUV"
+
+    # 2) associate_orders 第 7 步：cid(皖K9H528, suv) 必须留在车辆组内，cid_bad(无牌, sedan) 必须拆出
+    conn = sqlite3.connect(db_path)
+    build_db.associate_orders(conn)
+    row_ok = conn.execute(
+        "SELECT plate_final, vehicle_type, vehicle_id, coalesce(status_reason,'') FROM captures WHERE id=?",
+        (cid,),
+    ).fetchone()
+    row_bad = conn.execute(
+        "SELECT vehicle_id, coalesce(status_reason,'') FROM captures WHERE id=?",
+        (cid_bad,),
+    ).fetchone()
+    conn.close()
+    assert row_ok[0] == "皖K9H528" and row_ok[1] == "suv" and row_ok[2] is not None and row_ok[3] == "", row_ok
+    assert row_bad[0] is None and "与车辆主体车型" in row_bad[1], row_bad
+
+    # 3) correct_pass：传入 None 检测器也不应尝试重检 cid（直接跳过保护）
+    res_corr = reid_pipeline.correct_pass(db_path, None, None)
+    assert res_corr["replaced"] == 0 and res_corr["flagged"] == 0, res_corr
+    print("[PASS] 高置信车牌优先于视觉车型（promote / correct / associate_orders 全链路）")
+
+
 def main() -> None:
     test_plated_loose_not_sucked_into_no_plate_order()
     test_order_consensus_no_cross_fleet_bridge_and_restore()
@@ -443,6 +519,7 @@ def main() -> None:
     test_dual_source_lpr_osd_fusion()
     test_trim_osd_footer_in_lpr()
     test_choose_main_and_plate_promote_crop_sync()
+    test_plate_priority_over_vehicle_type()
     test_process_missing_skips_missing_files_without_clobbering_ok()
     print("ALL ORDER PLATE GUARD TESTS PASSED")
 

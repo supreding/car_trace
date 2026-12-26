@@ -1334,8 +1334,9 @@ def promote_by_order_plate(db_path: Path) -> dict[str, int]:
     """订单车牌锚定自动主车切换（在 plate_pass + instance_plate_pass 之后执行）。
 
     同一帧检测到多辆车时，若当前主车（instance_index=0）未命中订单共识车牌，
-    而同帧某个候选实例（instance_index>0）的高置信车牌与订单共识车牌一致（<=1.0）
-    且车型不与订单主车型冲突，自动将其提升为主车并安全对调裁剪图。
+    而同帧某个候选实例（instance_index>0）的高置信车牌与订单共识车牌一致（<=1.0），
+    自动将其提升为主车并安全对调裁剪图（高置信车牌命中优先于视觉车型分类，
+    避免地磅近景大货车车头被误判为 suv/sedan/bus 而被一票否决）。
     """
     db = sqlite3.connect(db_path, timeout=60)
     db.isolation_level = None
@@ -1401,16 +1402,21 @@ def promote_by_order_plate(db_path: Path) -> dict[str, int]:
             (row["id"],),
         ).fetchall()
         best_inst = None
-        best_rank = (99.0, 0.0)
+        best_rank = (99.0, 9, 0.0, 0.0)
         for inst in insts:
-            if float(inst["lpr_conf"]) < 0.75:
+            lpr_conf = float(inst["lpr_conf"])
+            if lpr_conf < 0.75:
                 continue
             d = build_db._plate_edit_distance(inst["lpr_plate"], cons_p)
             if d > 1.0:
                 continue
-            if cons_t and inst["vt"] and inst["vt"] != cons_t:
+            type_mismatch = 1 if (cons_t and inst["vt"] and inst["vt"] != cons_t) else 0
+            # 高置信车牌命中（conf>=0.85 或去省份精确一致 d==0）优先于视觉车型分类：
+            # 地磅近景大货车车头常被误判为 suv/sedan/bus，不得用视觉车型否决实锤车牌；
+            # 仅低置信模糊匹配（conf<0.85 且 d>0）才保留车型一致性门槛。
+            if type_mismatch and lpr_conf < 0.85 and d > 0.0:
                 continue
-            rank = (d, -float(inst["lpr_conf"]), -float(inst["det_score"]))
+            rank = (d, type_mismatch, -lpr_conf, -float(inst["det_score"]))
             if best_inst is None or rank < best_rank:
                 best_inst, best_rank = inst, rank
         if best_inst is not None:
@@ -1493,11 +1499,27 @@ def correct_pass(
         (build_db.QUARANTINE_PARK_LIKE,),
     ):
         order_group.setdefault((park, oid), vid)
+    order_plate_votes: dict[tuple[str, str], Counter] = defaultdict(Counter)
+    for park, oid, pf in db.execute(
+        """SELECT coalesce(park,'') AS park, order_id, plate_final FROM captures
+           WHERE coalesce(order_id,'')!='' AND order_id!='未关联图片'
+             AND coalesce(plate_final,'')!=''
+             AND coalesce(capture_status,'vehicle')!='no_vehicle'
+             AND coalesce(park,'') NOT LIKE ?""",
+        (build_db.QUARANTINE_PARK_LIKE,),
+    ):
+        order_plate_votes[(park, oid)][pf] += 1
+    order_cons_plate: dict[tuple[str, str], str] = {}
+    for key, cnt in order_plate_votes.items():
+        cons_p, _ = build_db._order_plate_profile(cnt)
+        if cons_p:
+            order_cons_plate[key] = cons_p
     roi_rules = load_camera_roi_rules(db)
     suspicious = []
     for row in db.execute(
         """SELECT id, filepath, coalesce(park,'') AS park, order_id, coalesce(stage,'') AS stage,
                   coalesce(osd_camera,'') AS osd_camera,
+                  coalesce(lpr_plate,'') AS lpr_plate, coalesce(lpr_conf, 0.0) AS lpr_conf,
                   vehicle_crop_path, vehicle_box, vehicle_det_score,
                   vehicle_color, vehicle_type, vehicle_type_conf, vehicle_id, status_reason
            FROM captures
@@ -1517,6 +1539,20 @@ def correct_pass(
         vid = order_group.get((row["park"], row["order_id"]))
         consensus = consensuses.get(vid) if vid else None
         if not consensus:
+            continue
+        cons_p = order_cons_plate.get((row["park"], row["order_id"]), "")
+        row_lpr = str(row["lpr_plate"] or "")
+        row_lpr_conf = float(row["lpr_conf"] or 0.0)
+        if (cons_p and row_lpr and row_lpr_conf >= 0.85
+                and build_db._plate_edit_distance(row_lpr, cons_p) <= 1.0):
+            # 当前主车框图像车牌已高置信命中订单主牌：优先信任车牌，绝不因近景车头
+            # 视觉车型/颜色误判而换回旁边的异牌车辆或拆出轨迹；若此前被误拆则恢复。
+            sr = row["status_reason"] or ""
+            if row["vehicle_id"] is None or "订单主车" in sr or "主体车型" in sr:
+                db.execute(
+                    "UPDATE captures SET vehicle_id=?, status_reason='' WHERE id=?",
+                    (vid, int(row["id"])),
+                )
             continue
         type_conflict = (bool(consensus["vehicle_type"])
                          and (not row["vehicle_type"] or row["vehicle_type"] != consensus["vehicle_type"]))

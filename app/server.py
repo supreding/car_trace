@@ -1245,6 +1245,13 @@ def _build_order_confidence_contexts(
             if (r.get("capture_status") or "vehicle") != "no_vehicle"
             and (r.get("plate_final") or "")
         )
+        if not plate_votes:
+            plate_votes = Counter(
+                r.get("plate_final") or r.get("osd_plate") or ""
+                for r in rows
+                if (r.get("stage") or "") != "人脸"
+                and (r.get("plate_final") or r.get("osd_plate") or "")
+            )
         main_plate = plate_votes.most_common(1)[0][0] if plate_votes else ""
         main_type = attr.get("vehicle_type") or ""
         if not main_type:
@@ -1330,18 +1337,20 @@ def _score_item_match_confidence(
 ) -> tuple[float | None, str, bool]:
     """计算单张抓拍归属于当前订单的综合可信度 (0~1)，返回 (score, reason, exempt)。
 
-    - 人脸照：不参与车辆可信度打分，exempt=True（前端始终保留展示）。
-    - 非人脸未检测到车辆：0.0。
-    - 权威环节（入磅/出磅/质检）与车牌匹配主牌的抓拍：高可信（>=0.90），
-      避免低检测分的真车照片被误杀。
+    - 人脸照、以及订单文件夹内人工/过磅权威环节（入磅/出磅/质检）：不参与车辆可信度打分，
+      exempt=True（前端不显示置信度、始终保留展示，绝不被过滤隐藏）。
+    - 非人脸未检测到车辆（capture_status='no_vehicle'）：
+      若车牌（plate_final / lpr_plate / osd_plate）已明确匹配订单主牌，拉高至高可信
+      （0.90~0.95）避免误拦截；其余无牌/不符的漏检帧为 0.0。
+    - 车牌匹配主牌的抓拍：高可信（>=0.85~0.95），避免低检测分或车型误判导致误杀。
     - 无车牌抓拍：综合检测置信度、外观 ReID 相似度、方向时序一致性、车型/颜色冲突评分，
       方向硬矛盾（如进园前大门出）或属性冲突的自然落到 <0.70 被默认过滤。
     """
     stage = item.get("stage") or ""
     if stage == "人脸":
         return None, "人脸抓拍，始终保留", True
-    if (item.get("capture_status") or "vehicle") == "no_vehicle":
-        return 0.0, "未检测到车辆", False
+    if stage in ("入磅", "出磅", "质检"):
+        return None, "过磅/质检人工环节，免置信度", True
 
     corr = corr or {}
     ctx = ctx or {}
@@ -1371,16 +1380,18 @@ def _score_item_match_confidence(
     vt = item.get("vehicle_type") or ""
     type_conflict = bool(vt and main_type and vt != main_type)
 
-    # 权威过磅/质检环节（有车帧）：仅当识别出明确不同的有效车牌时判低可信；
-    # 俯拍/夜间导致的纯视觉车型误判不隐藏权威过磅照片。
-    if stage in ("入磅", "出磅", "质检"):
-        if pf_dist is not None and pf_dist >= 4.0:
-            return 0.25, "过磅帧车牌与订单主牌不符", False
-        if pf_dist is not None and pf_dist <= 1.0:
-            return 0.98, "过磅/质检权威环节且车牌一致", False
-        if type_conflict:
-            return 0.85, "过磅/质检权威环节（车型识别存疑）", False
-        return 0.92, "过磅/质检权威环节", False
+    if (item.get("capture_status") or "vehicle") == "no_vehicle":
+        # 检测框漏检但车牌已明确命中订单主牌（例如大门出抓拍 OSD/车牌=鲁WYL887）：
+        # 拉高综合可信度，避免真实进出场记录被 0% 误拦截。
+        if (pf_dist is not None and pf_dist <= 1.0) or (
+            not pf and op_dist is not None and op_dist <= 1.0
+        ):
+            osd_only = pf_dist is None
+            score = 0.90 if osd_only else (0.95 if pf_dist == 0.0 else 0.92)
+            reason = ("OSD车牌与主牌一致（检测框漏检）" if osd_only
+                      else "车牌与订单主牌一致（检测框漏检）")
+            return score, reason, False
+        return 0.0, "未检测到车辆", False
 
     # 未关联图片（无订单上下文）
     oid = item.get("order_id") or ""
@@ -1446,8 +1457,8 @@ def _score_item_match_confidence(
         score = 0.90 if osd_only else (0.95 if pf_dist == 0.0 else 0.92)
         reasons = ["OSD车牌与主牌一致" if osd_only else "车牌与订单主牌一致"]
         if osd_only and type_conflict:
-            score -= 0.25
-            reasons.append("车型与订单主车不符")
+            score -= 0.05
+            reasons.append("车型识别存疑")
         if osd_only and dir_penalty >= 0.45:
             score -= 0.25
             reasons.append(dir_reason)
