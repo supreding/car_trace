@@ -964,7 +964,7 @@
           : (x.match_confidence >= 0.9
             ? `<span class="badge green" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`
             : `<span class="badge blue" title="${esc(x.match_confidence_reason || "")}">综合可信度 ${Math.round(x.match_confidence * 100)}%</span>`)) : "",
-        x.detection_count > 1 ? `<span class="badge amber">多目标 ${x.detection_count}</span>` : "",
+        x.extra_vehicles > 0 ? `<span class="badge amber">多目标 ${1 + x.extra_vehicles}</span>` : "",
         x.vehicle_det_score != null ? (x.vehicle_det_score < 0.8
           ? (isForcedStage ? "" : `<span class="badge amber">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%（低）</span>`)
           : `<span class="badge green">检测置信度 ${Math.round(x.vehicle_det_score * 100)}%</span>`) : "",

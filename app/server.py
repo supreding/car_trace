@@ -1404,13 +1404,11 @@ def _score_item_match_confidence(
     vt = item.get("vehicle_type") or ""
     type_conflict = bool(vt and main_type and vt != main_type)
 
-    # 同帧存在两辆及以上车辆，且主车、OSD 与同帧其他车辆均未识别出车牌：
-    # 存在严重重叠/遮挡/错选框风险，一律拉低综合可信度（允许默认阈值折叠）。
+    # 同帧存在两辆及以上有效车辆（以过滤后的 vehicle_instances 为准，即 extra_vehicles>=1，
+    # 避免把原始检测器的低分/极小背景碎片框 detection_count 误当成两辆车），
+    # 且主车、OSD 与同帧其他车辆均未识别出车牌：一律拉低综合可信度（允许默认阈值折叠）。
     extra_plates = (item.get("extra_plates") or "").strip()
-    has_multi_vehicles = (
-        int(item.get("detection_count") or 0) >= 2
-        or int(item.get("extra_vehicles") or 0) >= 1
-    )
+    has_multi_vehicles = int(item.get("extra_vehicles") or 0) >= 1
     if (
         (item.get("capture_status") or "vehicle") != "no_vehicle"
         and has_multi_vehicles

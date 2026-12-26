@@ -1137,7 +1137,7 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_time": "2026-12-18 09:41:00", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "", "lpr_plate": "SY526",
              "lpr_conf": 0.91, "vehicle_det_score": 0.90, "vehicle_type": "truck"},
-            # 同帧多车（>=2）且均未识别出车牌：无论过磅还是抓拍一律拉低综合可信度
+            # 同帧多车（extra_vehicles>=1）且均未识别出车牌：无论过磅还是抓拍一律拉低综合可信度
             {"id": 71377, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
              "capture_time": "2026-12-18 09:41:05", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "", "lpr_plate": "",
@@ -1146,8 +1146,15 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
             {"id": 71378, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
              "capture_time": "2026-12-18 08:30:00", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "", "lpr_plate": "",
-             "osd_plate": "", "detection_count": 3, "extra_vehicles": 0, "extra_plates": "",
+             "osd_plate": "", "detection_count": 3, "extra_vehicles": 2, "extra_plates": "",
              "vehicle_det_score": 0.95, "vehicle_type": "truck"},
+            # 原始 detection_count=2 但 extra_vehicles=0（如 #71642 杂物碎片已过滤，实际只有 1 辆车）：
+            # 不应误判为同帧多车，过磅环节仍保持免置信度
+            {"id": 71380, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:41:10", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "", "lpr_plate": "",
+             "osd_plate": "", "detection_count": 2, "extra_vehicles": 0, "extra_plates": "",
+             "vehicle_det_score": 0.91, "vehicle_type": "truck"},
             # 同帧多车但主车匹配主牌：仍保留豁免，不误伤
             {"id": 71379, "order_id": "ORD_MIX", "park": "P1", "stage": "入磅",
              "capture_time": "2026-12-18 08:10:05", "osd_camera": "",
@@ -1160,13 +1167,15 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertLess(by_id[71334]["match_confidence"], 0.70)
         self.assertLess(by_id[71335]["match_confidence"], 0.70)
         self.assertGreaterEqual(by_id[71368]["match_confidence"], 0.90)
-        # 入磅/出磅/质检人工环节（主牌或单车无牌）免置信度、始终保留
+        # 入磅/出磅/质检人工环节（主牌或单车无牌，含仅原始碎片 detection_count=2 但 extra_vehicles=0）免置信度、始终保留
         self.assertTrue(by_id[71369]["match_confidence_exempt"])
         self.assertIsNone(by_id[71369]["match_confidence"])
         self.assertTrue(by_id[71373]["match_confidence_exempt"])
         self.assertIsNone(by_id[71373]["match_confidence"])
         self.assertTrue(by_id[71379]["match_confidence_exempt"])
         self.assertIsNone(by_id[71379]["match_confidence"])
+        self.assertTrue(by_id[71380]["match_confidence_exempt"])
+        self.assertIsNone(by_id[71380]["match_confidence"])
         # 入磅/出磅明确识别出异牌（SY52 / SY526）：拉低可信度可折叠
         self.assertFalse(by_id[71375]["match_confidence_exempt"])
         self.assertLess(by_id[71375]["match_confidence"], 0.30)
