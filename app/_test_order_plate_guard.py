@@ -250,11 +250,31 @@ def test_fuzzy_plate_matching_rules() -> None:
     assert build_db._plate_edit_distance("鲁WL887", "鲁WYL887") == 1.0
     assert build_db._plate_edit_distance("皖KU0P888", "皖KUP888") == 1.0
 
-    # 4) 真正不同车牌必须明确拒绝（> 1.0）
+    # 4) 3~4位残缺车牌同车归并（SY52 / SY526 / SY527 / 皖KSY52 归为一类）与主牌补齐
+    assert build_db._plate_edit_distance("SY52", "SY526") <= 1.0
+    assert build_db._plate_edit_distance("SY52", "SY527") <= 1.0
+    assert build_db._plate_edit_distance("SY52", "皖KSY52") <= 1.0
+    assert build_db._plate_edit_distance("5Y52", "SY526") <= 1.0
+    assert build_db._plate_edit_distance("SY52", "皖KM6606") > 1.0
+    from collections import Counter
+    # 109012612140006 场景：皖KM6606(6)+皖KM6602(1)=7 vs SY52(4)+SY527(1)+SY526(1)=6
+    clusters_606 = build_db.cluster_order_plates(
+        Counter({"皖KM6606": 6, "皖KM6602": 1, "SY52": 4, "SY527": 1, "SY526": 1})
+    )
+    assert len(clusters_606) == 2, f"应聚成恰好 2 簇(车头 vs 挂尾): {clusters_606}"
+    assert clusters_606[0][0] == 7 and clusters_606[0][1] == "皖KM6606", clusters_606
+    assert clusters_606[1][0] == 6, clusters_606
+    # 主车牌自动补齐：K5713A(3) + 皖K5713(2) -> 皖K5713A；SY52(4) + 皖KSY52(1) -> 皖KSY52
+    assert build_db.select_order_main_plate(Counter({"K5713A": 3, "皖K5713": 2})) == "皖K5713A"
+    assert build_db.select_order_main_plate(Counter({"SY52": 4, "皖KSY52": 1})) == "皖KSY52"
+    # 同票时完整车牌优先
+    assert build_db.select_order_main_plate(Counter({"皖KM6606": 4, "SY52": 4})) == "皖KM6606"
+
+    # 5) 真正不同车牌必须明确拒绝（> 1.0）
     assert build_db._plate_edit_distance("皖KR5750", "皖K5713A") > 1.0
     assert build_db._plate_edit_distance("皖K11AP5", "皖K13AK5") > 1.0
 
-    # 5) Web 搜索 plate_matches_query（完整模糊、去省、形近、缺位、短片段、单省份）
+    # 6) Web 搜索 plate_matches_query（完整模糊、去省、形近、缺位、短片段、单省份）
     assert build_db.plate_matches_query("皖K5713A", "K5713A")
     assert build_db.plate_matches_query("皖K5713A", "鲁K57I3A")
     assert build_db.plate_matches_query("皖K5713A", "皖K5713")

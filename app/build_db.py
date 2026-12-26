@@ -1831,19 +1831,54 @@ def _plate_body(plate: str | None) -> str:
 
 
 def _plate_edit_distance(left: str, right: str) -> float:
-    """车牌加权编辑距离（实施文档 13.1）：
+    """车牌加权编辑距离（实施文档 13.1 + 3~4位残缺车牌同车归并）：
     1) 首个省份汉字完全不参与比对（兼容首字错认或缺失）；
     2) O<->0、I<->1 成本 0.0；形近混淆字符对（0/D/Q、1/L/T、2/Z、5/S、
        8/B、6/G/C、U/V、E/F、M/N）替换成本 0.5；其他替换成本 1.0；
-    3) 允许少/多 1 个字符（插/删成本 1.0，如 皖K5713 vs 皖K5713A、鲁WL887 vs 鲁WYL887）；
-    4) 主体长度 <5 或长度差 >1 返回 99.0。
+    3) 双方主体长度均 >=5：允许少/多 1 个字符（插/删成本 1.0，如 皖K5713 vs 皖K5713A、
+       鲁WL887 vs 鲁WYL887）；
+    4) 存在 3~4 位残缺车牌（如 SY52 vs SY526 / SY527 / 皖KSY52）：
+       - 完全一致返回 0.0；
+       - 较短串作为连续子串匹配较长串（4 位允许 <=0.5 形近误差，3 位要求精确连续子串）
+         返回 0.5（含形近误差则为 1.0），判定为同一车牌；
+       - 否则返回 99.0。
     判定口径：<= 1.0 视为同一车牌，> 1.0 视为不同车牌。
     """
     a, b = _plate_body(left), _plate_body(right)
-    if not a or not b or min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:
+    if not a or not b or min(len(a), len(b)) < 3:
         return 99.0
     if a == b:
         return 0.0
+    if min(len(a), len(b)) < 5:
+        short, long = (a, b) if len(a) <= len(b) else (b, a)
+        sl, ll = len(short), len(long)
+        best_sub = 99.0
+        for start in range(ll - sl + 1):
+            cost = 0.0
+            for k in range(sl):
+                c1, c2 = short[k], long[start + k]
+                if c1 == c2:
+                    continue
+                if frozenset((c1, c2)) in _CONFUSABLE_PAIRS:
+                    cost += 0.5
+                else:
+                    cost += 1.0
+                if cost > 0.5:
+                    break
+            if cost < best_sub:
+                best_sub = cost
+                if best_sub == 0.0:
+                    break
+        if sl == 3:
+            # 3 位短片段（如 K52）要求精确连续子串，避免误并
+            return 0.5 if best_sub == 0.0 else 99.0
+        # 4 位残缺牌（如 SY52 vs SY526 / SY527 / 皖KSY52 / 5Y52）：
+        # 精确子串距离 0.5，含 1 处形近混淆距离 1.0（均 <=1.0 判同车）
+        if best_sub <= 0.5:
+            return best_sub if sl == ll else (0.5 + best_sub)
+        return 99.0
+    if abs(len(a) - len(b)) > 1:
+        return 99.0
     m, n = len(a), len(b)
     dp = [float(j) for j in range(n + 1)]
     for i in range(1, m + 1):
@@ -1956,12 +1991,119 @@ def _guard_plate(plate_final: str | None, lpr_plate: str | None = None,
     return ""
 
 
+def _complete_cluster_plate(
+    cluster: list[str],
+    plate_counts: Counter,
+    extra_hints: Iterable[str] = (),
+) -> str:
+    """在同车车牌簇内尽可能补齐完整车牌作为代表车牌：
+    1) 优先完整标准车牌（normalize_plate(..., allow_partial=False)），其次带省份汉字、
+       其次位数更全、同完整度下票数更高；
+    2) 若簇内存在可互补的省份汉字（例如 K5713A + 皖K5713），自动补齐省份输出 皖K5713A；
+    3) extra_hints 可传入同单 OSD 参考车牌，仅在匹配该簇时参与补齐，不额外计票。
+    """
+    all_members = list(cluster)
+    for h in extra_hints:
+        if h and h not in all_members and any(_plate_edit_distance(h, m) <= 1.0 for m in cluster):
+            all_members.append(h)
+
+    def rank(p: str) -> tuple:
+        is_full = 1 if normalize_plate(p, allow_partial=False) else 0
+        has_prov = 1 if (p and "\u4e00" <= p[0] <= "\u9fff") else 0
+        body_len = len(_plate_body(p))
+        return (is_full, body_len, has_prov, plate_counts.get(p, 0), p)
+
+    best = max(all_members, key=rank)
+    if not normalize_plate(best, allow_partial=False):
+        # 尚未出现完整标准车牌时，尝试把簇内票数最高的省份汉字与最完整主体拼接补齐
+        # （例如 K5713A + 皖K5713 -> 皖K5713A）
+        prov_votes: Counter = Counter()
+        for p in all_members:
+            if p and "\u4e00" <= p[0] <= "\u9fff":
+                prov_votes[p[0]] += max(1, plate_counts.get(p, 0))
+        if prov_votes:
+            best_body_member = max(
+                all_members,
+                key=lambda p: (len(_plate_body(p)), plate_counts.get(p, 0), p),
+            )
+            body_part = (
+                best_body_member[1:]
+                if (best_body_member and "\u4e00" <= best_body_member[0] <= "\u9fff")
+                else best_body_member
+            )
+            top_prov = prov_votes.most_common(1)[0][0]
+            completed = normalize_plate(top_prov + body_part, allow_partial=True)
+            if completed and len(completed) > len(best):
+                best = completed
+    return best
+
+
+def cluster_order_plates(
+    plate_counts: Counter,
+    extra_hints: Iterable[str] = (),
+) -> list[tuple[int, str, list[str]]]:
+    """将订单内车牌按相似度归簇计票并补齐每簇代表车牌。
+
+    返回降序列表 [(cluster_votes, completed_plate, members), ...]：
+    - 相似车牌（去省份编辑距离 <=1.0，含 SY52/SY526/SY527、皖KM6606/皖KM6602、
+      鲁WYL887/皖WYL887）归入同一簇累加票数；
+    - 按总票数降序排列，平票时优先完整度更高的车牌簇；
+    - 每簇代表车牌尽可能补齐完整（完整标准牌 > 带省份 > 位数更全 > 票数更高）。
+    """
+    known = {p for p, c in plate_counts.items() if p and c > 0}
+    if not known:
+        return []
+    # 优先以更完整、票数更高的车牌作为簇锚点，防止残缺短串抢做锚点导致跨簇串连
+    ordered = sorted(
+        known,
+        key=lambda p: (
+            -(1 if normalize_plate(p, allow_partial=False) else 0),
+            -(1 if ("\u4e00" <= p[0] <= "\u9fff") else 0),
+            -len(p),
+            -plate_counts[p],
+            p,
+        ),
+    )
+    clusters: list[list[str]] = []
+    for p in ordered:
+        for cl in clusters:
+            if any(_plate_edit_distance(p, m) <= 1.0 for m in cl):
+                cl.append(p)
+                break
+        else:
+            clusters.append([p])
+    scored = []
+    for cl in clusters:
+        votes = sum(plate_counts[p] for p in cl)
+        rep = _complete_cluster_plate(cl, plate_counts, extra_hints=extra_hints)
+        scored.append((votes, rep, cl))
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            -(1 if normalize_plate(item[1], allow_partial=False) else 0),
+            -(1 if (item[1] and "\u4e00" <= item[1][0] <= "\u9fff") else 0),
+            -len(item[1]),
+            item[1],
+        )
+    )
+    return scored
+
+
+def select_order_main_plate(
+    plate_counts: Counter,
+    extra_hints: Iterable[str] = (),
+) -> str:
+    """选择订单主车牌：识别票数最多的相似车牌簇，并在该簇内尽可能补齐完整车牌。"""
+    scored = cluster_order_plates(plate_counts, extra_hints=extra_hints)
+    return scored[0][1] if scored else ""
+
+
 def _order_plate_profile(plate_counts: Counter) -> tuple[str, set[str]]:
-    """计算订单的共识车牌与已知车牌集合（去省份 + 形近/缺位距离 <=1.0 归簇计票）。
+    """计算订单的共识车牌与已知车牌集合（去省份 + 形近/缺位/残缺归簇计票）。
 
     返回 (consensus_plate, known_plates)：
-    - 先按去省份且加权距离 <=1.0 归簇计票（如 鲁WYL887+皖WYL887、皖K5713A+皖B5713A、
-      皖KM9U08+皖KM9V08 合并为同一簇），避免因省份/形近/单字误读落成无共识；
+    - 先按相似度归簇计票（如 鲁WYL887+皖WYL887、皖K5713A+皖B5713A、
+      SY52+SY526+SY527 合并为同一簇），并尽可能补齐簇代表车牌；
     - 仅当整单只有 1 个簇、或最大簇票数 >=2 且严格领先次大簇时才输出唯一共识，
       避免同单并存两辆不同车（如 2 vs 2）时强选或双向桥接；
     - known_plates 始终保留订单内全部非空车牌，供冲突否决使用。
@@ -1969,24 +2111,8 @@ def _order_plate_profile(plate_counts: Counter) -> tuple[str, set[str]]:
     known = {p for p, c in plate_counts.items() if p and c > 0}
     if not known:
         return "", set()
-    # 优先频次更高、且带完整省份汉字的读数作簇代表
-    ordered = sorted(
-        known,
-        key=lambda p: (-plate_counts[p], -len(p), p),
-    )
-    clusters: list[list[str]] = []
-    for p in ordered:
-        for cl in clusters:
-            if _plate_edit_distance(p, cl[0]) <= 1.0:
-                cl.append(p)
-                break
-        else:
-            clusters.append([p])
-    scored = sorted(
-        ((sum(plate_counts[p] for p in cl), cl[0]) for cl in clusters),
-        key=lambda item: (-item[0], item[1]),
-    )
-    top_count, top_plate = scored[0]
+    scored = cluster_order_plates(plate_counts)
+    top_count, top_plate, _ = scored[0]
     if len(scored) == 1:
         return top_plate, known
     if top_count >= 2 and top_count > scored[1][0]:

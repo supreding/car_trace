@@ -570,13 +570,39 @@ def stages():
     return jsonify([dict(row) for row in rows])
 
 
+def _order_main_plate_from_rows(rows: list[dict | sqlite3.Row]) -> str:
+    """从订单抓拍行中按相似车牌归簇计票选出识别最多的主车牌，并尽可能补齐完整车牌。"""
+    plate_votes: Counter = Counter()
+    osd_hints: list[str] = []
+    for r in rows:
+        stage = (r["stage"] if "stage" in r.keys() else "") if isinstance(r, sqlite3.Row) else (r.get("stage") or "")
+        if stage == "人脸":
+            continue
+        if isinstance(r, sqlite3.Row):
+            pf = r["plate_final"] or ""
+            lp = r["lpr_plate"] or "" if "lpr_plate" in r.keys() else ""
+            lc = float(r["lpr_conf"] or 0.0) if "lpr_conf" in r.keys() else 0.0
+            op = r["osd_plate"] or "" if "osd_plate" in r.keys() else ""
+        else:
+            pf = r.get("plate_final") or ""
+            lp = r.get("lpr_plate") or ""
+            lc = float(r.get("lpr_conf") or 0.0)
+            op = r.get("osd_plate") or ""
+        op_norm = build_db.normalize_plate(op, allow_partial=True) if op else ""
+        if op_norm:
+            osd_hints.append(op_norm)
+        eff = pf or (lp if (lp and lc >= 0.70) else "") or op_norm
+        if eff:
+            plate_votes[eff] += 1
+    return build_db.select_order_main_plate(plate_votes, extra_hints=osd_hints)
+
+
 def order_summary(db: sqlite3.Connection, order_id: str, park: str) -> dict:
-    """订单级汇总：每个订单确定一个大致发生时间和一个车牌号。
+    """订单级汇总：每个订单确定一个大致发生时间和一个主车牌号。
 
     - order_time：订单内最早的有效抓拍时间（OCR 时间），粗略代表订单发生时刻；
-    - plate：整单只取一个车牌——识别车牌 plate_final 多数票（票数→置信度→
-      字典序，保证结果唯一确定），整单没有识别车牌时回退摄像头 OSD 参考车牌
-      的多数票；"未关联图片"桶是伪订单（混装未归单抓拍），不产出车牌。
+    - plate：相似/残缺车牌先归簇合并计票（如 皖KM6606+皖KM6602、SY52+SY526），
+      取识别最多的簇，并在该簇内尽可能补齐完整车牌；"未关联图片"桶不产出车牌。
     """
     if order_id == "未关联图片":
         row = db.execute(
@@ -584,27 +610,24 @@ def order_summary(db: sqlite3.Connection, order_id: str, park: str) -> dict:
                WHERE order_id=? AND coalesce(park,'')=? AND coalesce(capture_time,'')!=''""",
             (order_id, park)).fetchone()
         return {"order_time": row["order_time"] or "", "plate": ""}
-    row = db.execute(
-        """SELECT
-             (SELECT MIN(capture_time) FROM captures
-               WHERE order_id=? AND coalesce(park,'')=? AND coalesce(capture_time,'')!='')
-               AS order_time,
-             (SELECT plate_final FROM captures
-               WHERE order_id=? AND coalesce(park,'')=? AND coalesce(plate_final,'')!=''
-               GROUP BY plate_final
-               ORDER BY COUNT(*) DESC, MAX(coalesce(plate_confidence,0)) DESC, plate_final
-               LIMIT 1) AS plate_final,
-             (SELECT osd_plate FROM captures
-               WHERE order_id=? AND coalesce(park,'')=? AND coalesce(osd_plate,'')!=''
-               GROUP BY osd_plate
-               ORDER BY COUNT(*) DESC, osd_plate
-               LIMIT 1) AS osd_pick""",
-        (order_id, park, order_id, park, order_id, park),
+    time_row = db.execute(
+        """SELECT MIN(capture_time) AS order_time FROM captures
+           WHERE order_id=? AND coalesce(park,'')=? AND coalesce(capture_time,'')!=''""",
+        (order_id, park),
     ).fetchone()
-    plate = (row["plate_final"] or "") if row else ""
-    if not plate and row:
-        plate = normalize_plate(row["osd_pick"] or "")
-    return {"order_time": (row["order_time"] or "") if row else "", "plate": plate}
+    plate_rows = db.execute(
+        """SELECT stage, coalesce(plate_final,'') AS plate_final,
+                  coalesce(lpr_plate,'') AS lpr_plate, coalesce(lpr_conf, 0.0) AS lpr_conf,
+                  coalesce(osd_plate,'') AS osd_plate
+           FROM captures
+           WHERE order_id=? AND coalesce(park,'')=?
+             AND coalesce(stage,'')!='人脸'
+             AND (coalesce(plate_final,'')!='' OR coalesce(lpr_plate,'')!=''
+                  OR coalesce(osd_plate,'')!='')""",
+        (order_id, park),
+    ).fetchall()
+    plate = _order_main_plate_from_rows(plate_rows)
+    return {"order_time": (time_row["order_time"] or "") if time_row else "", "plate": plate}
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1242,7 @@ def _build_order_confidence_contexts(
                        coalesce(capture_status,'vehicle') AS capture_status,
                        coalesce(plate_final,'') AS plate_final,
                        coalesce(lpr_plate,'') AS lpr_plate,
+                       coalesce(lpr_conf, 0.0) AS lpr_conf,
                        coalesce(osd_plate,'') AS osd_plate,
                        coalesce(osd_camera,'') AS osd_camera,
                        coalesce(camera_key,'') AS camera_key,
@@ -1246,20 +1270,7 @@ def _build_order_confidence_contexts(
     for k in order_keys:
         rows = rows_by_key.get(k, [])
         attr = attr_by_key.get(k, {})
-        plate_votes = Counter(
-            r.get("plate_final") or ""
-            for r in rows
-            if (r.get("capture_status") or "vehicle") != "no_vehicle"
-            and (r.get("plate_final") or "")
-        )
-        if not plate_votes:
-            plate_votes = Counter(
-                r.get("plate_final") or r.get("osd_plate") or ""
-                for r in rows
-                if (r.get("stage") or "") != "人脸"
-                and (r.get("plate_final") or r.get("osd_plate") or "")
-            )
-        main_plate = plate_votes.most_common(1)[0][0] if plate_votes else ""
+        main_plate = _order_main_plate_from_rows(rows)
         main_type = attr.get("vehicle_type") or ""
         if not main_type:
             tv = Counter(
@@ -1344,20 +1355,22 @@ def _score_item_match_confidence(
 ) -> tuple[float | None, str, bool]:
     """计算单张抓拍归属于当前订单的综合可信度 (0~1)，返回 (score, reason, exempt)。
 
-    - 人脸照、以及订单文件夹内人工/过磅权威环节（入磅/出磅/质检）：不参与车辆可信度打分，
-      exempt=True（前端不显示置信度、始终保留展示，绝不被过滤隐藏）。
+    - 人脸照：不参与车辆可信度打分，exempt=True（前端始终保留）。
+    - 过磅/质检人工环节（入磅/出磅/质检）：
+      若明确识别出与订单主车牌不同的车牌（如挂车尾 SY52 / 旁车异牌），拉低综合可信度
+      （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（匹配主牌或未识别车牌）
+      免置信度（exempt=True）始终保留。
     - 非人脸未检测到车辆（capture_status='no_vehicle'）：
       若车牌（plate_final / lpr_plate / osd_plate）已明确匹配订单主牌，拉高至高可信
       （0.90~0.95）避免误拦截；其余无牌/不符的漏检帧为 0.0。
     - 车牌匹配主牌的抓拍：高可信（>=0.85~0.95），避免低检测分或车型误判导致误杀。
+    - 明确识别出与主车牌不同的抓拍：拉低至 0.15~0.50，默认折叠隐藏。
     - 无车牌抓拍：综合检测置信度、外观 ReID 相似度、方向时序一致性、车型/颜色冲突评分，
       方向硬矛盾（如进园前大门出）或属性冲突的自然落到 <0.70 被默认过滤。
     """
     stage = item.get("stage") or ""
     if stage == "人脸":
         return None, "人脸抓拍，始终保留", True
-    if stage in ("入磅", "出磅", "质检"):
-        return None, "过磅/质检人工环节，免置信度", True
 
     corr = corr or {}
     ctx = ctx or {}
@@ -1372,12 +1385,14 @@ def _score_item_match_confidence(
         corr.get("plate") and main_plate
         and build_db._plate_edit_distance(corr["plate"], main_plate) <= 1.0
     ):
+        if stage in ("入磅", "出磅", "质检"):
+            return None, "过磅/质检人工环节，免置信度", True
         return 0.98, "人工已确认", False
 
     pf = item.get("plate_final") or ""
-    if not pf and "误读" not in pm_reason:
+    if not pf:
         cand_lpr = item.get("lpr_plate") or ""
-        if len(cand_lpr) >= 7 and float(item.get("lpr_conf") or 0.0) >= 0.90:
+        if cand_lpr and float(item.get("lpr_conf") or 0.0) >= 0.70:
             pf = cand_lpr
     op = item.get("osd_plate") or ""
     pf_dist = (build_db._plate_edit_distance(pf, main_plate)
@@ -1386,6 +1401,14 @@ def _score_item_match_confidence(
                if (op and main_plate) else None)
     vt = item.get("vehicle_type") or ""
     type_conflict = bool(vt and main_type and vt != main_type)
+
+    if stage in ("入磅", "出磅", "质检"):
+        # 明确识别出与订单主牌不同的车牌（如 109012612140006 中主牌 皖KM6606 下的 SY52/SY526/SY527）：
+        # 拉低综合可信度，使其能被可信度阈值折叠隐藏。
+        if pf_dist is not None and pf_dist > 1.0:
+            score = 0.20 if pf_dist >= 2.0 else 0.55
+            return score, f"识别车牌({pf})与订单主牌({main_plate})不符", False
+        return None, "过磅/质检人工环节，免置信度", True
 
     if (item.get("capture_status") or "vehicle") == "no_vehicle":
         # 检测框漏检但车牌已明确命中订单主牌（例如大门出抓拍 OSD/车牌=鲁WYL887）：
@@ -1473,10 +1496,10 @@ def _score_item_match_confidence(
 
     # 2) 车牌与订单主牌不符
     if pf_dist is not None and pf_dist > 1.0:
-        if pf_dist >= 4.0:
-            return 0.15, "车牌与订单主牌明显不符", False
-        score = 0.55
-        reasons = ["车牌与主牌存在差异"]
+        if pf_dist >= 2.0:
+            return 0.15, f"识别车牌({pf})与订单主牌({main_plate})明显不符", False
+        score = 0.50
+        reasons = [f"识别车牌({pf})与主牌存在差异"]
         if reid_sim is not None and reid_sim >= 0.72:
             score += 0.10
         if type_conflict:
@@ -1485,7 +1508,7 @@ def _score_item_match_confidence(
         if dir_penalty >= 0.45:
             score -= 0.20
             reasons.append(dir_reason)
-        return round(max(0.05, min(0.95, score)), 2), "；".join(reasons), False
+        return round(max(0.05, min(0.75, score)), 2), "；".join(reasons), False
 
     # 3) 无车牌抓拍：综合检测置信度、外观相似度、方向时序、车型/颜色冲突
     det = float(item["vehicle_det_score"]) if item.get("vehicle_det_score") is not None else 0.50

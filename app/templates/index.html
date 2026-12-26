@@ -856,7 +856,7 @@
 
     function confBannerHTML(hidden) {
       if (!hidden) return "";
-      return `<div class="conf-banner"><span>已按「综合可信度 ≥ ${esc(state.confMin)}%」隐藏 <b>${hidden}</b> 张低可信/无关或无车抓拍（人脸及过磅/质检照始终保留）</span><button type="button" class="rowbtn" onclick="disableConfFilter()">显示全部</button></div>`;
+      return `<div class="conf-banner"><span>已按「综合可信度 ≥ ${esc(state.confMin)}%」隐藏 <b>${hidden}</b> 张低可信/异牌或无车抓拍（人脸及正常过磅/质检照始终保留）</span><button type="button" class="rowbtn" onclick="disableConfFilter()">显示全部</button></div>`;
     }
 
     function syncConfUI() {

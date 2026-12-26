@@ -1127,17 +1127,32 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_time": "2026-12-18 08:05:00", "osd_camera": "大门抓拍进",
              "capture_status": "vehicle", "plate_final": "", "osd_plate": "皖KU0123",
              "vehicle_det_score": 0.60, "vehicle_type": "suv"},
+            # 入磅/出磅明确识别出与订单主牌不同的异牌（如挂车尾 SY52 / 被清洗的 SY526）：
+            # 必须拉低综合可信度（<0.30, exempt=False）以便默认阈值折叠隐藏
+            {"id": 71375, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:41:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "SY52", "lpr_plate": "SY52",
+             "lpr_conf": 0.98, "vehicle_det_score": 0.95, "vehicle_type": "truck"},
+            {"id": 71376, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:41:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "", "lpr_plate": "SY526",
+             "lpr_conf": 0.91, "vehicle_det_score": 0.90, "vehicle_type": "truck"},
         ]
         server.attach_match_confidence(items, db=None)
         by_id = {x["id"]: x for x in items}
         self.assertLess(by_id[71334]["match_confidence"], 0.70)
         self.assertLess(by_id[71335]["match_confidence"], 0.70)
         self.assertGreaterEqual(by_id[71368]["match_confidence"], 0.90)
-        # 入磅/出磅/质检人工环节免置信度、始终保留
+        # 入磅/出磅/质检人工环节（主牌或无牌）免置信度、始终保留
         self.assertTrue(by_id[71369]["match_confidence_exempt"])
         self.assertIsNone(by_id[71369]["match_confidence"])
         self.assertTrue(by_id[71373]["match_confidence_exempt"])
         self.assertIsNone(by_id[71373]["match_confidence"])
+        # 入磅/出磅明确识别出异牌（SY52 / SY526）：拉低可信度可折叠
+        self.assertFalse(by_id[71375]["match_confidence_exempt"])
+        self.assertLess(by_id[71375]["match_confidence"], 0.30)
+        self.assertFalse(by_id[71376]["match_confidence_exempt"])
+        self.assertLess(by_id[71376]["match_confidence"], 0.30)
         # 人脸始终保留
         self.assertTrue(by_id[71370]["match_confidence_exempt"])
         self.assertIsNone(by_id[71370]["match_confidence"])
