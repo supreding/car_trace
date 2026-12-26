@@ -538,6 +538,47 @@ def test_plate_priority_over_vehicle_type() -> None:
     print("[PASS] 高置信车牌优先于视觉车型（promote / correct / associate_orders 全链路）")
 
 
+def test_reset_unplated_for_retry_no_type_filter() -> None:
+    """验证空车牌重跑重置（不限车型、保护人工标注、原地去尾字）。"""
+    import reid_pipeline
+
+    tmp = Path(tempfile.mkdtemp())
+    db_path = tmp / "retry.db"
+    conn = sqlite3.connect(db_path)
+    build_db.ensure_schema(conn)
+    build_db.ensure_label_schema(conn)
+    # 1) 正式订单无牌 suv（不能按 truck 漏掉）
+    c1 = _add_cap(conn, tmp, order_id="O1", stage="入磅", ts="2026-12-10 10:00:00",
+                  filename="o1.jpg", plate_final="", lpr_plate=None, osd_plate="", vtype="suv")
+    # 2) 未关联图片无牌 sedan（strict 必须包含）
+    c2 = _add_cap(conn, tmp, order_id="未关联图片", stage="抓拍", ts="2026-12-10 10:05:00",
+                  filename="u1.jpg", plate_final="", lpr_plate=None, osd_plate="", vtype="sedan")
+    # 3) 未关联图片有 OSD 但无 LPR（strict 不包含，all 包含）
+    c3 = _add_cap(conn, tmp, order_id="未关联图片", stage="抓拍", ts="2026-12-10 10:06:00",
+                  filename="u2.jpg", plate_final="皖K12345", lpr_plate=None, osd_plate="皖K12345", vtype="truck")
+    # 4) 老数据带挂字（无需重跑，原地去掉挂字）
+    c4 = _add_cap(conn, tmp, order_id="O1", stage="出磅", ts="2026-12-10 10:10:00",
+                  filename="o2.jpg", plate_final="皖KSY52挂", lpr_plate="皖KSY52挂", lpr_conf=0.98, vtype="truck")
+    conn.execute("UPDATE captures SET lpr_attempted_at='2026-12-01T00:00:00'")
+    conn.commit()
+    conn.close()
+
+    r_strict = reid_pipeline.reset_unplated_for_retry(db_path, mode="strict")
+    assert r_strict["reset"] == 2 and r_strict["captures_stripped"] == 1, r_strict
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT lpr_attempted_at FROM captures WHERE id=?", (c1,)).fetchone()[0] is None
+    assert conn.execute("SELECT lpr_attempted_at FROM captures WHERE id=?", (c2,)).fetchone()[0] is None
+    assert conn.execute("SELECT lpr_attempted_at FROM captures WHERE id=?", (c3,)).fetchone()[0] is not None
+    assert conn.execute("SELECT lpr_plate, plate_final FROM captures WHERE id=?", (c4,)).fetchone() == ("皖KSY52", "皖KSY52")
+    conn.execute("UPDATE captures SET lpr_attempted_at='2026-12-01T00:00:00'")
+    conn.commit()
+    conn.close()
+
+    r_all = reid_pipeline.reset_unplated_for_retry(db_path, mode="all")
+    assert r_all["reset"] == 3, r_all
+    print("[PASS] 空车牌补跑重置（不限车型 + strict/all 分档 + 原地去挂字）")
+
+
 def main() -> None:
     test_plated_loose_not_sucked_into_no_plate_order()
     test_order_consensus_no_cross_fleet_bridge_and_restore()
@@ -548,6 +589,7 @@ def main() -> None:
     test_trim_osd_footer_in_lpr()
     test_choose_main_and_plate_promote_crop_sync()
     test_plate_priority_over_vehicle_type()
+    test_reset_unplated_for_retry_no_type_filter()
     test_process_missing_skips_missing_files_without_clobbering_ok()
     print("ALL ORDER PLATE GUARD TESTS PASSED")
 
