@@ -1397,6 +1397,7 @@ def _build_order_confidence_contexts(
             "core_embs": core_embs,
             "exempt_order": exempt_order,
             "exempt_order_reason": exempt_reason,
+            "order_total_count": len(rows),
         }
     return contexts, emb_by_id
 
@@ -1745,6 +1746,52 @@ def attach_match_confidence(
             old_reason = item.get("match_confidence_reason") or ""
             extra = "存在更高可信度的大门出，重复无牌出门"
             item["match_confidence_reason"] = f"{old_reason}；{extra}" if old_reason else extra
+
+    # 订单保底展示规则：若某个正式订单按默认综合可信度阈值（>=0.80）过滤后展示不足 3 张，
+    # 则从被过滤的照片里按综合可信度从高到低补足至 3 张；补足展示的照片免屏蔽且不标红色低可信标签。
+    by_order: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for item in items:
+        oid = item.get("order_id") or ""
+        if oid and oid != "未关联图片":
+            by_order[(item.get("park") or "", oid)].append(item)
+
+    min_order_shown = 3
+    conf_threshold = 0.80
+    for k, group in by_order.items():
+        ctx = contexts.get(k) or {}
+        if ctx.get("exempt_order"):
+            continue
+        # 仅在完整订单视图（或无 DB 单测）上触发保底，避免 /api/search 等局部检索结果误放行
+        order_total = int(ctx.get("order_total_count") or 0)
+        if db is not None and order_total > 0 and len(group) < order_total:
+            continue
+        passed: list[dict] = []
+        hidden: list[dict] = []
+        for item in group:
+            if item.get("match_confidence_exempt") or (item.get("stage") or "") == "人脸":
+                passed.append(item)
+                continue
+            sc = item.get("match_confidence")
+            if sc is not None and float(sc) + 1e-9 >= conf_threshold:
+                passed.append(item)
+            else:
+                hidden.append(item)
+        need = min_order_shown - len(passed)
+        if need <= 0 or not hidden:
+            continue
+        hidden.sort(
+            key=lambda it: (
+                float(it.get("match_confidence") if it.get("match_confidence") is not None else -1.0),
+                1 if (it.get("capture_status") or "vehicle") != "no_vehicle" else 0,
+                float(it.get("vehicle_det_score") or 0.0),
+                -int(it.get("id") or 0),
+            ),
+            reverse=True,
+        )
+        for item in hidden[:need]:
+            item["match_confidence_exempt"] = True
+            item["match_confidence"] = None
+            item["match_confidence_reason"] = "订单过滤后不足3张，按综合可信度从高到低保底展示"
     return items
 
 

@@ -1501,6 +1501,51 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertLess(dup_by_id[71662]["match_confidence"], 0.65)
         self.assertIn("存在更高可信度的大门出", dup_by_id[71662]["match_confidence_reason"])
 
+        # 订单保底展示规则：若订单过滤后不足 3 张，按综合可信度从高到低补足至 3 张，
+        # 且补足展示的照片免屏蔽、不标红色低可信标签（match_confidence=None, exempt=True），
+        # 其余更低分照片仍保持隐藏。
+        floor_items = [
+            {"id": 72001, "order_id": "ORD_FLOOR", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 10:00:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KG9H62",
+             "vehicle_det_score": 0.94, "vehicle_type": "truck"},
+            # 多车无牌 0.30（高 det 0.95 -> 第 1 补足）
+            {"id": 72002, "order_id": "ORD_FLOOR", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 10:00:01", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "", "extra_vehicles": 1,
+             "vehicle_det_score": 0.95, "vehicle_type": "truck"},
+            # 多车无牌 0.30（次高 det 0.88 -> 第 2 补足）
+            {"id": 72003, "order_id": "ORD_FLOOR", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 10:05:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "", "extra_vehicles": 1,
+             "vehicle_det_score": 0.88, "vehicle_type": "truck"},
+            # 异牌 0.20 -> 仍隐藏
+            {"id": 72004, "order_id": "ORD_FLOOR", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 10:00:02", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KM9N62",
+             "vehicle_det_score": 0.76, "vehicle_type": "truck"},
+            # 无车无牌 0.10 -> 仍隐藏
+            {"id": 72005, "order_id": "ORD_FLOOR", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 10:00:03", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": ""},
+            {"id": 72006, "order_id": "ORD_FLOOR", "park": "P1", "stage": "质检",
+             "capture_time": "2026-12-18 09:59:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": ""},
+        ]
+        server.attach_match_confidence(floor_items, db=None)
+        fl_by_id = {x["id"]: x for x in floor_items}
+        # 原通过 1 张 (#72001) + 按可信度补足 2 张 (#72002, #72003) -> 均免屏蔽且不标红标
+        for cid in (72001, 72002, 72003):
+            self.assertTrue(fl_by_id[cid]["match_confidence_exempt"], fl_by_id[cid])
+            self.assertIsNone(fl_by_id[cid]["match_confidence"], fl_by_id[cid])
+        # 其余 3 张仍保持低可信折叠
+        self.assertFalse(fl_by_id[72004]["match_confidence_exempt"])
+        self.assertEqual(fl_by_id[72004]["match_confidence"], 0.20)
+        self.assertFalse(fl_by_id[72005]["match_confidence_exempt"])
+        self.assertEqual(fl_by_id[72005]["match_confidence"], 0.10)
+        self.assertFalse(fl_by_id[72006]["match_confidence_exempt"])
+        self.assertEqual(fl_by_id[72006]["match_confidence"], 0.10)
+
     def test_internal_date_range_filtering(self):
         """内部接口 /api/orders、/api/vehicles、/api/search 支持 date_from/date_to 闭区间查询（含倒序自动交换）。"""
         client = server.app.test_client()
