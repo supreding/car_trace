@@ -1417,6 +1417,8 @@ def _score_item_match_confidence(
       若未识别/OCR 出任何车牌（plate_final / 高置信 lpr_plate / 底部黑条 osd_plate 均为空），
       无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.10，exempt=False），默认阈值折叠隐藏；
       若抓拍环节车牌已明确匹配订单主牌，拉高至高可信（0.90~0.95）避免误拦截，不符则为 0.10。
+    - 选框车型与车辆主体车型不符已拆出待人工复核（status_reason 含「选框车型(...)不符...已拆出待人工复核」）
+      且未命中订单主牌：无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.25，exempt=False），默认折叠隐藏。
     - 过磅/质检人工环节（入磅/出磅/质检）：
       若明确识别出与订单主车牌不同的车牌（如挂车尾 SY52 / 旁车异牌），拉低综合可信度
       （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（检测到单车或漏检但有匹配车牌）
@@ -1489,6 +1491,21 @@ def _score_item_match_confidence(
         and not op
     ):
         return 0.10, "未检测到车辆且未识别出车牌", False
+
+    # 聚类阶段已因「选框车型(...)与车辆主体车型(...)不符，已拆出待人工复核」拆出轨迹，
+    # 且本帧未命中订单主牌：无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.25），默认折叠隐藏。
+    status_reason = (item.get("status_reason") or "").strip()
+    plate_matched_main = (
+        (pf_dist is not None and pf_dist <= 1.0)
+        or (not pf and op_dist is not None and op_dist <= 1.0)
+    )
+    if (
+        "选框车型(" in status_reason
+        and "不符" in status_reason
+        and "已拆出待人工复核" in status_reason
+        and not plate_matched_main
+    ):
+        return 0.25, status_reason, False
 
     if stage in ("入磅", "出磅", "质检"):
         # 明确识别出与订单主牌不同的车牌（如 109012612140006 中主牌 皖KM6606 下的 SY52/SY526/SY527）：
