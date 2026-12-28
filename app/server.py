@@ -1409,13 +1409,14 @@ def _score_item_match_confidence(
       或订单自带图片 <=4 张：不参与综合可信度屏蔽，也不展示可信度标签（exempt=True, score=None）。
     - 同帧检测到两辆车及以上且主车、OSD 与同帧其他车辆均未识别出车牌：
       无论环节一律拉低综合可信度（0.30，exempt=False），默认阈值折叠隐藏。
+    - 非人脸未检测到车辆（capture_status='no_vehicle'）：
+      若未识别/OCR 出任何车牌（plate_final / 高置信 lpr_plate / 底部黑条 osd_plate 均为空），
+      无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.0，exempt=False），默认阈值折叠隐藏；
+      若抓拍环节车牌已明确匹配订单主牌，拉高至高可信（0.90~0.95）避免误拦截，不符则为 0.0。
     - 过磅/质检人工环节（入磅/出磅/质检）：
       若明确识别出与订单主车牌不同的车牌（如挂车尾 SY52 / 旁车异牌），拉低综合可信度
-      （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（匹配主牌或单车无牌）
+      （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（检测到单车或漏检但有匹配车牌）
       免置信度（exempt=True）始终保留。
-    - 非人脸未检测到车辆（capture_status='no_vehicle'）：
-      若车牌（plate_final / lpr_plate / osd_plate）已明确匹配订单主牌，拉高至高可信
-      （0.90~0.95）避免误拦截；其余无牌/不符的漏检帧为 0.0。
     - 车牌匹配主牌的抓拍：高可信（>=0.85~0.95），避免低检测分或车型误判导致误杀。
     - 明确识别出与主车牌不同的抓拍：拉低至 0.15~0.50，默认折叠隐藏。
     - 无车牌抓拍：综合检测置信度、外观 ReID 相似度、方向时序一致性、车型/颜色冲突评分，
@@ -1447,12 +1448,12 @@ def _score_item_match_confidence(
             return None, "过磅/质检人工环节，免置信度", True
         return 0.98, "人工已确认", False
 
-    pf = item.get("plate_final") or ""
+    pf = (item.get("plate_final") or "").strip()
     if not pf:
-        cand_lpr = item.get("lpr_plate") or ""
+        cand_lpr = (item.get("lpr_plate") or "").strip()
         if cand_lpr and float(item.get("lpr_conf") or 0.0) >= 0.70:
             pf = cand_lpr
-    op = item.get("osd_plate") or ""
+    op = (item.get("osd_plate") or "").strip()
     pf_dist = (build_db._plate_edit_distance(pf, main_plate)
                if (pf and main_plate) else None)
     op_dist = (build_db._plate_edit_distance(op, main_plate)
@@ -1474,12 +1475,24 @@ def _score_item_match_confidence(
     ):
         return 0.30, "同帧多车且均未识别出车牌", False
 
+    # 非人脸且未检测到车辆，同时也没有识别/OCR 出车牌（主车牌与底部黑条 OSD 均为空）：
+    # 无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度，允许默认阈值折叠隐藏。
+    if (
+        (item.get("capture_status") or "vehicle") == "no_vehicle"
+        and not pf
+        and not op
+    ):
+        return 0.0, "未检测到车辆且未识别出车牌", False
+
     if stage in ("入磅", "出磅", "质检"):
         # 明确识别出与订单主牌不同的车牌（如 109012612140006 中主牌 皖KM6606 下的 SY52/SY526/SY527）：
         # 拉低综合可信度，使其能被可信度阈值折叠隐藏。
         if pf_dist is not None and pf_dist > 1.0:
             score = 0.20 if pf_dist >= 2.0 else 0.55
             return score, f"识别车牌({pf})与订单主牌({main_plate})不符", False
+        if not pf and op_dist is not None and op_dist > 1.0:
+            score = 0.20 if op_dist >= 2.0 else 0.55
+            return score, f"OSD车牌({op})与订单主牌({main_plate})不符", False
         return None, "过磅/质检人工环节，免置信度", True
 
     if (item.get("capture_status") or "vehicle") == "no_vehicle":

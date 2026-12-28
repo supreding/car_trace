@@ -1108,9 +1108,10 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_time": "2026-12-18 08:10:00", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "皖KU0123", "vehicle_det_score": 0.36,
              "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
-            # 人脸照（始终保留）、入磅漏检照（免置信度始终保留）、
+            # 人脸照（始终保留）、
             # 未检出车辆但车牌命中订单主牌的抓拍（如 #72241 鲁WYL887 -> 拉高置信度不被拦截）、
-            # 以及真正无车无牌照（0.0 被隐藏）
+            # 未检出车辆且未识别/OCR 出车牌的照片（无论抓拍/入磅/出磅/质检 -> 0.0 被隐藏）、
+            # 以及未检出车辆但有底部黑条 OSD 命中主牌的过磅照（不拉低）
             {"id": 71370, "order_id": "ORD_MIX", "park": "P1", "stage": "人脸",
              "capture_time": "2026-12-18 09:00:00", "osd_camera": "",
              "capture_status": "no_vehicle", "plate_final": ""},
@@ -1122,7 +1123,16 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_status": "no_vehicle", "plate_final": "皖KU0123", "osd_plate": "皖KU0123"},
             {"id": 71373, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
              "capture_time": "2026-12-18 09:40:00", "osd_camera": "",
-             "capture_status": "no_vehicle", "plate_final": ""},
+             "capture_status": "no_vehicle", "plate_final": "", "osd_plate": ""},
+            {"id": 71381, "order_id": "ORD_MIX", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 08:11:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": "", "osd_plate": ""},
+            {"id": 71382, "order_id": "ORD_MIX", "park": "P1", "stage": "质检",
+             "capture_time": "2026-12-18 08:08:00", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": "", "osd_plate": ""},
+            {"id": 71383, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:40:30", "osd_camera": "",
+             "capture_status": "no_vehicle", "plate_final": "", "osd_plate": "皖KU0123"},
             {"id": 71374, "order_id": "ORD_MIX", "park": "P1", "stage": "抓拍",
              "capture_time": "2026-12-18 08:05:00", "osd_camera": "大门抓拍进",
              "capture_status": "vehicle", "plate_final": "", "osd_plate": "皖KU0123",
@@ -1167,15 +1177,19 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertLess(by_id[71334]["match_confidence"], 0.70)
         self.assertLess(by_id[71335]["match_confidence"], 0.70)
         self.assertGreaterEqual(by_id[71368]["match_confidence"], 0.90)
-        # 入磅/出磅/质检人工环节（主牌或单车无牌，含仅原始碎片 detection_count=2 但 extra_vehicles=0）免置信度、始终保留
+        # 入磅/出磅/质检人工环节（检测到单车且匹配主牌或单车无牌，或漏检但有匹配 OSD 车牌）免置信度、始终保留
         self.assertTrue(by_id[71369]["match_confidence_exempt"])
         self.assertIsNone(by_id[71369]["match_confidence"])
-        self.assertTrue(by_id[71373]["match_confidence_exempt"])
-        self.assertIsNone(by_id[71373]["match_confidence"])
         self.assertTrue(by_id[71379]["match_confidence_exempt"])
         self.assertIsNone(by_id[71379]["match_confidence"])
         self.assertTrue(by_id[71380]["match_confidence_exempt"])
         self.assertIsNone(by_id[71380]["match_confidence"])
+        self.assertTrue(by_id[71383]["match_confidence_exempt"])
+        self.assertIsNone(by_id[71383]["match_confidence"])
+        # 未检测到车辆且未识别/OCR 出车牌：无论出磅/入磅/质检/抓拍一律拉低为 0.0 可默认折叠
+        for cid in (71371, 71373, 71381, 71382):
+            self.assertEqual(by_id[cid]["match_confidence"], 0.0, by_id[cid])
+            self.assertFalse(by_id[cid]["match_confidence_exempt"], by_id[cid])
         # 入磅/出磅明确识别出异牌（SY52 / SY526）：拉低可信度可折叠
         self.assertFalse(by_id[71375]["match_confidence_exempt"])
         self.assertLess(by_id[71375]["match_confidence"], 0.30)
@@ -1189,9 +1203,6 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         # 人脸始终保留
         self.assertTrue(by_id[71370]["match_confidence_exempt"])
         self.assertIsNone(by_id[71370]["match_confidence"])
-        # 无车无牌照仍为 0.0 被隐藏
-        self.assertEqual(by_id[71371]["match_confidence"], 0.0)
-        self.assertFalse(by_id[71371]["match_confidence_exempt"])
         # 未检测到车辆但车牌已确认命中订单主牌：置信度拉高至 >= 0.90 不被拦截
         self.assertGreaterEqual(by_id[71372]["match_confidence"], 0.90)
         self.assertFalse(by_id[71372]["match_confidence_exempt"])
@@ -1224,47 +1235,50 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         mem.row_factory = sqlite3.Row
         build_db.ensure_schema(mem)
         build_db.ensure_loose_assignments_schema(mem)
-        # 园区 A：无未关联图片，订单 OA1 有 6 张图（含异牌与多车无牌）-> 全部免屏蔽
-        for idx, (st, pf, ev) in enumerate([
-            ("入磅", "皖KA1111", 0), ("入磅", "皖KA1111", 0), ("入磅", "SY52", 0),
-            ("出磅", "皖KA1111", 0), ("出磅", "", 1), ("抓拍", "", 0),
+        # 园区 A：无未关联图片，订单 OA1 有 6 张图（含异牌、多车无牌、无车无牌）-> 全部免屏蔽
+        for idx, (st, pf, ev, cs) in enumerate([
+            ("入磅", "皖KA1111", 0, "vehicle"), ("入磅", "皖KA1111", 0, "vehicle"),
+            ("入磅", "SY52", 0, "vehicle"), ("出磅", "皖KA1111", 0, "vehicle"),
+            ("出磅", "", 1, "vehicle"), ("入磅", "", 0, "no_vehicle"),
         ], start=1):
             mem.execute(
                 """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
                                          plate_final, lpr_plate, lpr_conf, vehicle_type)
-                   VALUES (?, '无散图园区', 'OA1', ?, '2026-12-20 10:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
-                (idx, st, pf, pf or None),
+                   VALUES (?, '无散图园区', 'OA1', ?, '2026-12-20 10:00:00', ?, ?, ?, 0.98, 'truck')""",
+                (idx, st, cs, pf, pf or None),
             )
             if ev:
                 mem.execute("INSERT INTO vehicle_instances (capture_id, instance_index) VALUES (?, 1)", (idx,))
         # 园区 B：存在未关联图片；OB_SMALL 自带 4 张（+1 张从未关联归入=共 5 张）-> 自带<=4 免屏蔽；
-        # OB_BIG 自带 5 张 -> 正常屏蔽异牌
+        # OB_BIG 自带 5 张 -> 正常屏蔽异牌与无车无牌
         mem.execute(
             """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status, vehicle_type)
                VALUES (100, '有散图园区', '未关联图片', '抓拍', '2026-12-20 09:00:00', 'vehicle', 'truck')"""
         )
-        for idx, (st, pf) in enumerate([
-            ("入磅", "皖KB2222"), ("入磅", "SY52"), ("出磅", "皖KB2222"), ("出磅", ""), ("抓拍", ""),
+        for idx, (st, pf, cs) in enumerate([
+            ("入磅", "皖KB2222", "vehicle"), ("入磅", "SY52", "vehicle"),
+            ("出磅", "皖KB2222", "vehicle"), ("出磅", "", "no_vehicle"), ("抓拍", "", "vehicle"),
         ], start=201):
             mem.execute(
                 """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
                                          plate_final, lpr_plate, lpr_conf, vehicle_type)
-                   VALUES (?, '有散图园区', 'OB_SMALL', ?, '2026-12-20 10:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
-                (idx, st, pf, pf or None),
+                   VALUES (?, '有散图园区', 'OB_SMALL', ?, '2026-12-20 10:00:00', ?, ?, ?, 0.98, 'truck')""",
+                (idx, st, cs, pf, pf or None),
             )
         mem.execute(
             """INSERT INTO loose_assignments (capture_id, park, from_order, to_order, moved_at)
                VALUES (205, '有散图园区', '未关联图片', 'OB_SMALL', '2026-12-20T10:05:00')"""
         )
-        for idx, (st, pf) in enumerate([
-            ("入磅", "皖KB3333"), ("入磅", "皖KB3333"), ("入磅", "SY52"),
-            ("出磅", "皖KB3333"), ("出磅", "皖KB3333"),
+        for idx, (st, pf, cs) in enumerate([
+            ("入磅", "皖KB3333", "vehicle"), ("入磅", "皖KB3333", "vehicle"),
+            ("入磅", "SY52", "vehicle"), ("出磅", "皖KB3333", "vehicle"),
+            ("入磅", "", "no_vehicle"),
         ], start=301):
             mem.execute(
                 """INSERT INTO captures (id, park, order_id, stage, capture_time, capture_status,
                                          plate_final, lpr_plate, lpr_conf, vehicle_type)
-                   VALUES (?, '有散图园区', 'OB_BIG', ?, '2026-12-20 11:00:00', 'vehicle', ?, ?, 0.98, 'truck')""",
-                (idx, st, pf, pf or None),
+                   VALUES (?, '有散图园区', 'OB_BIG', ?, '2026-12-20 11:00:00', ?, ?, ?, 0.98, 'truck')""",
+                (idx, st, cs, pf, pf or None),
             )
         mem.commit()
 
@@ -1287,9 +1301,11 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         for cid in range(201, 206):
             self.assertTrue(q_by_id[cid]["match_confidence_exempt"], q_by_id[cid])
             self.assertIsNone(q_by_id[cid]["match_confidence"], q_by_id[cid])
-        # OB_BIG（自带 5 张 > 4）：异牌 #303 仍拉低至 0.20 可折叠
+        # OB_BIG（自带 5 张 > 4）：异牌 #303 拉低至 0.20，无车无牌入磅 #305 拉低至 0.0 可折叠
         self.assertFalse(q_by_id[303]["match_confidence_exempt"])
         self.assertLess(q_by_id[303]["match_confidence"], 0.30)
+        self.assertFalse(q_by_id[305]["match_confidence_exempt"])
+        self.assertEqual(q_by_id[305]["match_confidence"], 0.0)
         mem.close()
 
         # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
