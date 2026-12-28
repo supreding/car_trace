@@ -1255,6 +1255,10 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertIn("toggleShowAllCurrent", html)
         self.assertNotIn("suspectGroupHTML", html)
         self.assertNotIn("可疑照片", html)
+        # 车辆轨迹页：有订单分组置顶，未关联订单抓拍合并为底部单条「其他抓拍」
+        self.assertIn('[...orderGroups, {order_id: "", items: otherItems}]', html)
+        self.assertIn('const label = isOrder ? `订单 ${esc(g.order_id)}` : "其他抓拍";', html)
+        self.assertNotIn("⚠ ${LOOSE_ORDER_LABEL}", html)
         # /api/parks 按照片数量从多到少排序
         client = server.app.test_client()
         parks = client.get("/api/parks").get_json()

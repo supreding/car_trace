@@ -509,7 +509,7 @@
       text-align: center
     }
 
-    /* 订单分组（车辆轨迹页）：同订单抓拍折叠为一组，未关联订单的抓拍单独成组 */
+    /* 订单分组（车辆轨迹页）：有订单的抓拍按订单分组置顶，其余合并为底部「其他抓拍」 */
     .ord-group {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -561,25 +561,26 @@
       display: block
     }
 
-    /* 未关联订单组：琥珀色警示并置顶显示 */
+    /* 其他抓拍组（未关联订单）：置于底部，柔和中性样式 */
     .ord-group.no-order {
-      border-color: #fde68a
+      border-color: var(--line);
+      border-style: dashed
     }
 
     .ord-group.no-order .ord-head {
-      background: #fffbeb
+      background: #f8fafc
     }
 
     .ord-group.no-order .ord-head:hover {
-      background: #fef3c7
+      background: #f1f5f9
     }
 
     .ord-group.no-order .ord-head .t {
-      color: var(--amber)
+      color: var(--muted)
     }
 
     .ord-group.no-order .ord-head .s {
-      color: #b45309
+      color: var(--muted)
     }
 
     #modal {
@@ -1315,28 +1316,38 @@
     }
 
     /* ---------------- 按订单分组（车辆轨迹页） ----------------
-       同一订单的抓拍折叠为一组；"未关联图片"（库内未归单占位 order_id）和
-       空 order_id 的抓拍视为未归单，各自单独成组，用警示色置顶提醒补录；
-       订单组保持轨迹时间顺序。 */
+       有订单的抓拍按订单号折叠为一组，保持轨迹时间顺序排在上方；
+       未关联订单（order_id 为空或"未关联图片"）的抓拍统一合并为底部一条「其他抓拍」折叠组。 */
     function groupedTimelineHTML(rows) {
       const LOOSE = LOOSE_ORDER_ID;
-      const groups = [];
+      const orderGroups = [];
       const indexOf = new Map();
+      const otherItems = [];
       for (const x of rows) {
         const loose = !x.order_id || x.order_id === LOOSE;
-        const key = loose ? "c:" + x.id : "o:" + x.order_id;
-        if (!indexOf.has(key)) {indexOf.set(key, groups.length); groups.push({order_id: loose ? "" : x.order_id, items: []})}
-        groups[indexOf.get(key)].items.push(x);
+        if (loose) {
+          otherItems.push(x);
+          continue;
+        }
+        const key = "o:" + x.order_id;
+        if (!indexOf.has(key)) {indexOf.set(key, orderGroups.length); orderGroups.push({order_id: x.order_id, items: []})}
+        orderGroups[indexOf.get(key)].items.push(x);
       }
-      const ordered = [...groups.filter(g => !g.order_id), ...groups.filter(g => g.order_id)];
+      const ordered = otherItems.length
+        ? [...orderGroups, {order_id: "", items: otherItems}]
+        : orderGroups;
       return ordered.map((g, i) => {
-        const times = g.items.map(x => x.capture_time || "").filter(Boolean).sort();
-        const span = times.length ? `${times[0].slice(5, 16)} ~ ${times[times.length - 1].slice(11, 19)}` : "";
-        const dates = new Set(g.items.map(x => x.date)).size;
-        const meta = [`${g.items.length} 张`, dates > 1 ? `跨${dates}个日期` : "", span].filter(Boolean).join(" · ");
-        const label = g.order_id ? `订单 ${esc(g.order_id)}` : `⚠ ${LOOSE_ORDER_LABEL} · 抓拍 #${g.items[0].id}`;
-        const groupClass = g.order_id ? "ord-group" : "ord-group no-order";
-        const gotoBtn = g.order_id
+        const isOrder = !!g.order_id;
+        let meta = `${g.items.length} 张`;
+        if (isOrder) {
+          const times = g.items.map(x => x.capture_time || "").filter(Boolean).sort();
+          const span = times.length ? `${times[0].slice(5, 16)} ~ ${times[times.length - 1].slice(11, 19)}` : "";
+          const dates = new Set(g.items.map(x => x.date)).size;
+          meta = [`${g.items.length} 张`, dates > 1 ? `跨${dates}个日期` : "", span].filter(Boolean).join(" · ");
+        }
+        const label = isOrder ? `订单 ${esc(g.order_id)}` : "其他抓拍";
+        const groupClass = isOrder ? "ord-group" : "ord-group no-order";
+        const gotoBtn = isOrder
           ? `<button class="rowbtn" onclick="event.stopPropagation(); gotoOrder('${esc(g.order_id)}')">查看订单完整轨迹</button>` : "";
         return `<div class="${groupClass}" id="og-${i}">
       <div class="ord-head" onclick="toggleGroup('og-${i}')">
@@ -1370,8 +1381,13 @@
         const it = state.active || {};
         const render = () => {
           const {shown, hidden} = applyConfFilter(rows);
+          const orderIds = [...new Set(rows.map(x => x.order_id).filter(o => o && o !== LOOSE_ORDER_ID))];
+          const hasOther = rows.some(x => !x.order_id || x.order_id === LOOSE_ORDER_ID);
+          const orderSummary = orderIds.length
+            ? `关联 ${orderIds.length} 个订单${hasOther ? " · 含其他抓拍" : ""}`
+            : (hasOther ? "仅其他抓拍" : "无订单");
           mainHead(`车辆 #${vid}`,
-            `${shown.length}${hidden && !state.showAllCurrent ? `/${rows.length}` : ""} 张 · ${esc(it.plate || "无车牌")} · 订单 ${esc(String(it.order_ids || it.order_id || "—").replaceAll(LOOSE_ORDER_ID, LOOSE_ORDER_LABEL))}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
+            `${shown.length}${hidden && !state.showAllCurrent ? `/${rows.length}` : ""} 张 · ${esc(it.plate || "无车牌")} · ${orderSummary}${multiPark ? ` · ${esc(rows[0]?.park || it.park || "未标注园区")}` : ""}`,
             null, `<button onclick="setAllGroups(true)">展开全部</button><button onclick="setAllGroups(false)">收起全部</button>`);
           $("tl").innerHTML = confBannerHTML(hidden) + (shown.length ? groupedTimelineHTML(shown) : `<div class="empty">${hidden ? "当前没有达标抓拍，可点击上方「显示全部」查看" : "没有抓拍"}</div>`);
         };
