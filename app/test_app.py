@@ -1209,6 +1209,42 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         # OSD 车牌命中订单主牌即使车型误判为 suv 也不应掉到 80% 以下
         self.assertGreaterEqual(by_id[71374]["match_confidence"], 0.85)
 
+        # 无车牌抓拍 ReID 相似度扣分：sim=0.59 (<0.62) 即使高检测分(95%)也应扣分落到 <0.80 折叠；
+        # sim=0.65 (>=0.62) 正常放行；sim=0.78 (>=0.75) 拉高至 0.90
+        anchor_emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        reid_ctx = {
+            "main_plate": "皖KV8570", "main_type": "truck",
+            "main_color": "red", "main_color_conf": 0.9,
+            "first_weigh_in": datetime(2026, 12, 8, 14, 12, 12),
+            "last_weigh_out": datetime(2026, 12, 8, 15, 33, 21),
+            "first_confirmed_in": None,
+            "t_core_min": datetime(2026, 12, 8, 14, 12, 12),
+            "t_core_max": datetime(2026, 12, 8, 15, 33, 21),
+            "core_embs": [anchor_emb],
+            "exempt_order": False, "exempt_order_reason": "",
+        }
+        unplated_item = {
+            "id": 6644, "order_id": "109012612080002", "park": "P1", "stage": "抓拍",
+            "capture_time": "2026-12-08 17:04:05", "osd_camera": "大门抓拍出",
+            "capture_status": "vehicle", "plate_final": "", "osd_plate": "",
+            "vehicle_det_score": 0.95, "vehicle_color": "red",
+            "vehicle_color_conf": 1.0, "vehicle_type": "truck", "extra_vehicles": 0,
+        }
+        emb_59 = np.array([0.59, float(np.sqrt(1 - 0.59 ** 2)), 0.0, 0.0], dtype=np.float32)
+        emb_65 = np.array([0.65, float(np.sqrt(1 - 0.65 ** 2)), 0.0, 0.0], dtype=np.float32)
+        emb_78 = np.array([0.78, float(np.sqrt(1 - 0.78 ** 2)), 0.0, 0.0], dtype=np.float32)
+        sc_59, rs_59, ex_59 = server._score_item_match_confidence(unplated_item, reid_ctx, emb=emb_59)
+        sc_65, _, ex_65 = server._score_item_match_confidence(unplated_item, reid_ctx, emb=emb_65)
+        sc_78, rs_78, ex_78 = server._score_item_match_confidence(unplated_item, reid_ctx, emb=emb_78)
+        self.assertFalse(ex_59)
+        self.assertLess(sc_59, 0.80)
+        self.assertIn("外观相似度偏低", rs_59)
+        self.assertFalse(ex_65)
+        self.assertGreaterEqual(sc_65, 0.80)
+        self.assertFalse(ex_78)
+        self.assertGreaterEqual(sc_78, 0.90)
+        self.assertIn("外观高度相似", rs_78)
+
         # 前端去掉顶栏可信度开关，常驻 ≥80% 过滤，单次展开仅作用于当前订单且切单自动重置
         from pathlib import Path
         import build_db

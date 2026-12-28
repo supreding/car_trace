@@ -1611,7 +1611,8 @@ def _score_item_match_confidence(
         elif reid_sim < 0.50:
             score -= 0.18
             reasons.append(f"外观相似度低({round(reid_sim * 100)}%)")
-        elif reid_sim < 0.58:
+        else:
+            # 无车牌且外观相似度 < 62%（不够高）：扣分使其默认落到 80% 阈值以下折叠
             score -= 0.08
             reasons.append(f"外观相似度偏低({round(reid_sim * 100)}%)")
     if dir_penalty > 0:
