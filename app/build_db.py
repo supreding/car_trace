@@ -2970,6 +2970,26 @@ def _refresh_order_attributes(conn: sqlite3.Connection,
 
 
 GATE_IN_LOOSE_WINDOW_SECONDS = 210 * 60  # 进门抓拍（早于入磅排队）归单时间窗：3.5 小时
+GATE_TINY_BOX_MIN_AREA = 0.015  # 大门进/出无车牌远景背景框面积占比下限（1.5%）
+
+
+def _box_area_ratio(vehicle_box: str | list | None, resolution: str | None) -> float | None:
+    """计算检测框占整张图的面积比例 (0~1)，缺字段或格式非法返回 None。"""
+    if not vehicle_box or not resolution or "x" not in str(resolution):
+        return None
+    try:
+        box = json.loads(vehicle_box) if isinstance(vehicle_box, str) else vehicle_box
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return None
+        w_s, h_s = str(resolution).lower().split("x", 1)
+        w, h = float(w_s), float(h_s)
+        if w <= 0 or h <= 0:
+            return None
+        bw = max(0.0, float(box[2]) - float(box[0]))
+        bh = max(0.0, float(box[3]) - float(box[1]))
+        return (bw * bh) / (w * h)
+    except Exception:
+        return None
 
 
 def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
@@ -3057,6 +3077,12 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
                 dir_penalty = 1800
         elif loose_dir == "out":
             if loose_dt < t_start - timedelta(minutes=10):
+                dir_penalty = 10800
+            elif not has_any_plate and any(
+                loose_dt > ct + timedelta(seconds=30)
+                for ct in (order.get("confirmed_gate_out_times") or ())
+            ):
+                # 订单已有车牌实锤的大门出，30 秒后再出现的无牌大门出明显是后车离场，禁止误挂
                 dir_penalty = 10800
             elif loose_dt < t_end - timedelta(minutes=10):
                 dir_penalty = 1200
@@ -3155,7 +3181,7 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
         """SELECT id, coalesce(park,''), date, capture_time, plate_final,
                   reid_embedding, vehicle_type, filepath, filename,
                   lpr_plate, lpr_conf, osd_plate, coalesce(osd_camera,''),
-                  coalesce(capture_status,'vehicle')
+                  coalesce(capture_status,'vehicle'), vehicle_box, resolution
            FROM captures
            WHERE order_id='未关联图片'
              AND capture_time IS NOT NULL AND capture_time!=''
@@ -3179,13 +3205,13 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
             filtered_loose.append(row)
     loose_rows = filtered_loose
 
-    # 订单索引：只收有可靠时间的车辆帧（同时记录最早入磅/最晚出磅，供方向时序裁决）
+    # 订单索引：只收有可靠时间的车辆帧（同时记录最早入磅/最晚出磅及实锤大门出，供方向时序裁决）
     orders: dict[tuple[str, str], dict] = {}
     for (park, order_id, capture_time, stage, plate, blob, vtype, filepath,
-         lpr_plate, lpr_conf, osd_plate) in conn.execute(
+         lpr_plate, lpr_conf, osd_plate, osd_camera) in conn.execute(
         """SELECT coalesce(park,''), order_id, capture_time, coalesce(stage,''),
                   plate_final, reid_embedding, vehicle_type, filepath,
-                  lpr_plate, lpr_conf, osd_plate
+                  lpr_plate, lpr_conf, osd_plate, coalesce(osd_camera,'')
            FROM captures
            WHERE coalesce(order_id,'')!='' AND order_id!='未关联图片'
              AND capture_time IS NOT NULL AND capture_time!=''
@@ -3194,7 +3220,7 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
         order = orders.setdefault(
             (park, order_id),
             {"park": park, "times": [], "weigh_in_times": [], "weigh_out_times": [],
-             "plates": Counter(), "embs": [],
+             "gate_out_plated": [], "plates": Counter(), "embs": [],
              "types": Counter(), "dirs": {}, "nearest_anchor": {}})
         dt_val = datetime.strptime(capture_time, "%Y-%m-%d %H:%M:%S")
         order["times"].append(dt_val)
@@ -3205,6 +3231,8 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
         eff_plate = _guard_plate(plate, lpr_plate, lpr_conf, osd_plate)
         if eff_plate:
             order["plates"][eff_plate] += 1
+            if stage == "抓拍" and "出" in (osd_camera or ""):
+                order["gate_out_plated"].append((dt_val, eff_plate))
         if blob:
             feature = np.frombuffer(blob, np.float32)
             norm = np.linalg.norm(feature)
@@ -3248,14 +3276,26 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
                 cl[0] for cl in clusters
                 if sum(order["plates"][m] for m in cl) >= 2
             ]
+        order["confirmed_gate_out_times"] = [
+            dt for dt, p in order.get("gate_out_plated", [])
+            if any(_plate_edit_distance(p, tp) <= 1.0 for tp in order["strong_plates"])
+        ]
 
     plan = []
     skips: dict[str, int] = {}
     for row in loose_rows:
         (capture_id, park, _date, capture_time, plate, blob,
          vehicle_type, filepath, filename,
-         lpr_plate, lpr_conf, osd_plate, osd_camera, cap_status) = row
+         lpr_plate, lpr_conf, osd_plate, osd_camera, cap_status,
+         vehicle_box, resolution) = row
         has_plate = bool((plate or "") or (lpr_plate or "") or (osd_plate or ""))
+        if not has_plate and ("进" in (osd_camera or "") or "出" in (osd_camera or "")):
+            area_ratio = _box_area_ratio(vehicle_box, resolution)
+            if area_ratio is not None and area_ratio < GATE_TINY_BOX_MIN_AREA:
+                skips["远景极小框无车牌抓拍，不参与自动归单"] = (
+                    skips.get("远景极小框无车牌抓拍，不参与自动归单", 0) + 1
+                )
+                continue
         emb_vec = None
         if blob:
             feature = np.frombuffer(blob, np.float32)

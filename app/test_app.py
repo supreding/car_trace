@@ -1402,6 +1402,94 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         m_late_in, _ev, _skip = build_db._match_loose_capture(loose_late_in_3h, orders, 7200, 0.55, 0.03)
         self.assertIsNone(m_late_in)
 
+        # 重复出门防线（归单层）：订单已有实锤大门出，30 秒后再出现的无牌大门出不得再塞进该订单
+        orders_with_out = {
+            ("P1", "ORD_OUT"): dict(
+                orders[("P1", "ORD_MIX")],
+                confirmed_gate_out_times=[datetime(2026, 12, 18, 9, 45, 0)],
+            )
+        }
+        loose_dup_out = {
+            "park": "P1", "dt": datetime(2026, 12, 18, 9, 48, 0),
+            "plate": "", "lpr_plate": "", "osd_plate": "", "guard_plate": "",
+            "osd_camera": "大门抓拍出", "vehicle_type": "truck", "emb": emb,
+        }
+        m_dup, _ev, skip_dup = build_db._match_loose_capture(loose_dup_out, orders_with_out, 7200, 0.55, 0.03)
+        self.assertIsNone(m_dup)
+        self.assertIn("方向与订单时段矛盾", skip_dup)
+
+        # 重复出门防线 + 远景极小框降权（综合可信度层）：
+        # 1) #71654 实锤出门后 3 分钟的无牌大门出 #71656（且远景框 1.0%）-> 扣分落到 <0.60 折叠；
+        # 2) 实锤出门后仅 12 秒的同车背向无牌连拍（正常框）-> 不被误判为重复出门；
+        # 3) 无实锤出门时出现两张间隔 >30s 的无牌大门出 -> 保留置信度更高者，较低者扣分折叠。
+        dup_items = [
+            {"id": 71650, "order_id": "ORD_DUP1", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 14:14:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0123",
+             "vehicle_det_score": 0.95, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71651, "order_id": "ORD_DUP1", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 15:52:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0123",
+             "vehicle_det_score": 0.95, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71654, "order_id": "ORD_DUP1", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 15:55:49", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "皖KU0123", "osd_plate": "皖KU0123",
+             "vehicle_det_score": 0.83, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71655, "order_id": "ORD_DUP1", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 15:56:01", "osd_camera": "大门抓拍出(背向)",
+             "capture_status": "vehicle", "plate_final": "", "osd_plate": "",
+             "vehicle_det_score": 0.90, "vehicle_box": "[200, 200, 1200, 1000]",
+             "resolution": "1920x1264", "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71656, "order_id": "ORD_DUP1", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 15:58:52", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "", "osd_plate": "",
+             "vehicle_det_score": 0.90, "vehicle_box": "[684, 216, 822, 394]",
+             "resolution": "1920x1264", "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            # ORD_DUP2：无实锤出门，两张间隔 5 分钟的无牌大门出竞争 -> 保留较高者，较低者扣分（共 5 张 > 4 不触发小订单豁免）
+            {"id": 71658, "order_id": "ORD_DUP2", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 15:00:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0999",
+             "vehicle_det_score": 0.95, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71659, "order_id": "ORD_DUP2", "park": "P1", "stage": "入磅",
+             "capture_time": "2026-12-18 15:00:01", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0999",
+             "vehicle_det_score": 0.95, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71660, "order_id": "ORD_DUP2", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 16:00:00", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "皖KU0999",
+             "vehicle_det_score": 0.95, "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71661, "order_id": "ORD_DUP2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 16:03:00", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "", "osd_plate": "",
+             "vehicle_det_score": 0.92, "vehicle_box": "[200, 200, 1200, 1000]",
+             "resolution": "1920x1264", "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+            {"id": 71662, "order_id": "ORD_DUP2", "park": "P1", "stage": "抓拍",
+             "capture_time": "2026-12-18 16:08:00", "osd_camera": "大门抓拍出",
+             "capture_status": "vehicle", "plate_final": "", "osd_plate": "",
+             "vehicle_det_score": 0.72, "vehicle_box": "[200, 200, 1200, 1000]",
+             "resolution": "1920x1264", "vehicle_color": "red", "vehicle_color_conf": 1.0,
+             "vehicle_type": "truck"},
+        ]
+        server.attach_match_confidence(dup_items, db=None)
+        dup_by_id = {x["id"]: x for x in dup_items}
+        self.assertGreaterEqual(dup_by_id[71654]["match_confidence"], 0.90)
+        self.assertGreaterEqual(dup_by_id[71655]["match_confidence"], 0.80)
+        self.assertLess(dup_by_id[71656]["match_confidence"], 0.50)
+        self.assertIn("重复无牌出门", dup_by_id[71656]["match_confidence_reason"])
+        self.assertIn("检测框过小", dup_by_id[71656]["match_confidence_reason"])
+        self.assertGreaterEqual(dup_by_id[71661]["match_confidence"], 0.80)
+        self.assertLess(dup_by_id[71662]["match_confidence"], 0.65)
+        self.assertIn("存在更高可信度的大门出", dup_by_id[71662]["match_confidence_reason"])
+
     def test_internal_date_range_filtering(self):
         """内部接口 /api/orders、/api/vehicles、/api/search 支持 date_from/date_to 闭区间查询（含倒序自动交换）。"""
         client = server.app.test_client()

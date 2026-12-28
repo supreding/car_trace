@@ -1328,6 +1328,7 @@ def _build_order_confidence_contexts(
         first_weigh_in = None
         last_weigh_out = None
         first_confirmed_in = None
+        confirmed_gate_outs: list[datetime] = []
         core_times: list[datetime] = []
         core_embs: list[np.ndarray] = []
 
@@ -1359,6 +1360,8 @@ def _build_order_confidence_contexts(
                 d_str = _event_direction(r.get("osd_camera") or "") or _event_direction(r.get("camera_key") or "")
                 if d_str == "in" and (first_confirmed_in is None or dt < first_confirmed_in):
                     first_confirmed_in = dt
+                elif d_str == "out":
+                    confirmed_gate_outs.append(dt)
 
             cid = int(r["id"]) if r.get("id") is not None else -1
             if cid in emb_by_id and (st in ("入磅", "出磅") or plate_ok):
@@ -1388,6 +1391,7 @@ def _build_order_confidence_contexts(
             "first_weigh_in": first_weigh_in,
             "last_weigh_out": last_weigh_out,
             "first_confirmed_in": first_confirmed_in,
+            "confirmed_gate_outs": confirmed_gate_outs,
             "t_core_min": min(core_times) if core_times else None,
             "t_core_max": max(core_times) if core_times else None,
             "core_embs": core_embs,
@@ -1620,6 +1624,18 @@ def _score_item_match_confidence(
     if dir_penalty > 0:
         score -= dir_penalty
         reasons.append(dir_reason)
+    # 订单已有车牌实锤匹配的大门出时，间隔 >30 秒（非同车正/背向连拍）的重复无牌大门出扣分
+    if t is not None and direction == "out":
+        confirmed_outs = ctx.get("confirmed_gate_outs") or []
+        if confirmed_outs and all(abs((t - ct).total_seconds()) > 30 for ct in confirmed_outs):
+            score -= 0.25
+            reasons.append("订单已有同牌大门出，重复无牌出门")
+    # 大门进/出无车牌抓拍若检测框面积占比 <1.5%（如远景地磅/背景车被当主车），降权防误放行
+    if direction in ("in", "out"):
+        area_ratio = build_db._box_area_ratio(item.get("vehicle_box"), item.get("resolution"))
+        if area_ratio is not None and area_ratio < build_db.GATE_TINY_BOX_MIN_AREA:
+            score -= 0.15
+            reasons.append(f"检测框过小({area_ratio * 100:.1f}%)，疑似远景背景车")
     if type_conflict:
         score -= 0.40
         reasons.append("车型与订单主车不符")
@@ -1653,6 +1669,65 @@ def attach_match_confidence(
         item["match_confidence"] = score
         item["match_confidence_reason"] = reason
         item["match_confidence_exempt"] = exempt
+
+    # 同订单若出现多张无车牌大门出（间隔 >30s，非同车正/背向连拍），保留综合可信度最高的，
+    # 其余重复无牌出门扣分（-0.20）折叠，避免把后续其他无牌车辆的离场照一并展出。
+    unplated_outs_by_order: dict[tuple[str, str], list[tuple[dict, datetime]]] = defaultdict(list)
+    for item in items:
+        if item.get("match_confidence_exempt"):
+            continue
+        score = item.get("match_confidence")
+        if score is None or score < 0.60:
+            continue
+        if (item.get("stage") or "") != "抓拍":
+            continue
+        if (item.get("capture_status") or "vehicle") == "no_vehicle":
+            continue
+        pf = (item.get("plate_final") or "").strip()
+        if not pf:
+            cand_lpr = (item.get("lpr_plate") or "").strip()
+            if cand_lpr and float(item.get("lpr_conf") or 0.0) >= 0.55:
+                pf = cand_lpr
+        op = (item.get("osd_plate") or "").strip()
+        if pf or op:
+            continue
+        d_str = (
+            item.get("_dir_override")
+            or _event_direction(item.get("osd_camera") or "")
+            or _event_direction(item.get("camera_key") or "")
+        )
+        if d_str != "out":
+            continue
+        t = _parse_ts_opt(item.get("capture_time") or "")
+        oid = item.get("order_id") or ""
+        if t is None or not oid or oid == "未关联图片":
+            continue
+        unplated_outs_by_order[(item.get("park") or "", oid)].append((item, t))
+
+    for k, group in unplated_outs_by_order.items():
+        if len(group) < 2:
+            continue
+        ctx = contexts.get(k) or {}
+        t_out = ctx.get("last_weigh_out")
+        winner_item, winner_t = max(
+            group,
+            key=lambda pair: (
+                float(pair[0]["match_confidence"]),
+                float(pair[0].get("vehicle_det_score") or 0.0),
+                -abs((pair[1] - t_out).total_seconds()) if t_out else 0.0,
+                -int(pair[0].get("id") or 0),
+            ),
+        )
+        for item, t in group:
+            if item is winner_item:
+                continue
+            if abs((t - winner_t).total_seconds()) <= 30:
+                continue
+            new_score = round(max(0.05, float(item["match_confidence"]) - 0.20), 2)
+            item["match_confidence"] = new_score
+            old_reason = item.get("match_confidence_reason") or ""
+            extra = "存在更高可信度的大门出，重复无牌出门"
+            item["match_confidence_reason"] = f"{old_reason}；{extra}" if old_reason else extra
     return items
 
 
