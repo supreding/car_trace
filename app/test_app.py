@@ -1147,6 +1147,12 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "capture_time": "2026-12-18 09:41:00", "osd_camera": "",
              "capture_status": "vehicle", "plate_final": "", "lpr_plate": "SY526",
              "lpr_conf": 0.91, "vehicle_det_score": 0.90, "vehicle_type": "truck"},
+            # 入磅/出磅被判误读清空 plate_final、但 lpr_plate 仍在 0.55~0.69 区间（如 #71920 皖K01253 58%）：
+            # 与主牌明显不符时同样拉低综合可信度（0.20, exempt=False）默认折叠，不能被当成无牌豁免
+            {"id": 71920, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
+             "capture_time": "2026-12-18 09:41:02", "osd_camera": "",
+             "capture_status": "vehicle", "plate_final": "", "lpr_plate": "皖K01253",
+             "lpr_conf": 0.58, "vehicle_det_score": 0.85, "vehicle_type": "truck"},
             # 同帧多车（extra_vehicles>=1）且均未识别出车牌：无论过磅还是抓拍一律拉低综合可信度
             {"id": 71377, "order_id": "ORD_MIX", "park": "P1", "stage": "出磅",
              "capture_time": "2026-12-18 09:41:05", "osd_camera": "",
@@ -1190,11 +1196,13 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         for cid in (71371, 71373, 71381, 71382):
             self.assertEqual(by_id[cid]["match_confidence"], 0.10, by_id[cid])
             self.assertFalse(by_id[cid]["match_confidence_exempt"], by_id[cid])
-        # 入磅/出磅明确识别出异牌（SY52 / SY526）：拉低可信度可折叠
+        # 入磅/出磅明确识别出异牌（SY52 / SY526 / 58% 异牌 皖K01253）：拉低可信度可折叠
         self.assertFalse(by_id[71375]["match_confidence_exempt"])
         self.assertLess(by_id[71375]["match_confidence"], 0.30)
         self.assertFalse(by_id[71376]["match_confidence_exempt"])
         self.assertLess(by_id[71376]["match_confidence"], 0.30)
+        self.assertFalse(by_id[71920]["match_confidence_exempt"])
+        self.assertLess(by_id[71920]["match_confidence"], 0.30)
         # 同帧多车且均未识别出车牌：一律拉低可信度（<=0.30, exempt=False）
         self.assertFalse(by_id[71377]["match_confidence_exempt"])
         self.assertLessEqual(by_id[71377]["match_confidence"], 0.30)

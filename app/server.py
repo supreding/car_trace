@@ -1451,7 +1451,9 @@ def _score_item_match_confidence(
     pf = (item.get("plate_final") or "").strip()
     if not pf:
         cand_lpr = (item.get("lpr_plate") or "").strip()
-        if cand_lpr and float(item.get("lpr_conf") or 0.0) >= 0.70:
+        # 与 reid_pipeline 写入阈值（完整车牌 >=0.55、残缺 >=0.70）对齐，避免像
+        # #71920（出磅 皖K01253 58%，plate_final 被判误读清空）那样前端展示异牌却因 <0.70 被当无牌放行。
+        if cand_lpr and float(item.get("lpr_conf") or 0.0) >= 0.55:
             pf = cand_lpr
     op = (item.get("osd_plate") or "").strip()
     pf_dist = (build_db._plate_edit_distance(pf, main_plate)
