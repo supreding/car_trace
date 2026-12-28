@@ -2969,8 +2969,12 @@ def _refresh_order_attributes(conn: sqlite3.Connection,
         )
 
 
+GATE_IN_LOOSE_WINDOW_SECONDS = 210 * 60  # 进门抓拍（早于入磅排队）归单时间窗：3.5 小时
+
+
 def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
-                         sim_threshold: float, sim_margin: float) -> tuple:
+                         sim_threshold: float, sim_margin: float,
+                         gate_in_window_seconds: int | None = None) -> tuple:
     """单张未关联抓拍的订单匹配。返回 (命中订单key或None, 证据dict, 跳过原因)。
 
     证据分两级：
@@ -2994,9 +2998,15 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
         (loose.get("plate") or "") or (loose.get("lpr_plate") or "")
         or (loose.get("osd_plate") or "") or (loose.get("guard_plate") or "")
     )
-    # 车牌锚定与外观通道均以 window_seconds（默认 2 小时）为界，避免同车一日多趟
-    # （相隔 3~5 小时）跨趟误挂到另一笔订单。
+    # 默认以 window_seconds（2 小时）为界，避免同车一日多趟（相隔 3~5 小时）跨趟误挂；
+    # 进门抓拍（大门抓拍进）常需在场外/场内排队待检，早于入磅的归单时间窗放宽至
+    # gate_in_window_seconds（默认 3.5 小时 = 210 分钟）。
     eff_window = window_seconds
+    eff_gate_in_window = (
+        max(window_seconds, GATE_IN_LOOSE_WINDOW_SECONDS)
+        if gate_in_window_seconds is None
+        else max(window_seconds, int(gate_in_window_seconds))
+    )
     cam = loose.get("osd_camera") or ""
     loose_dir = ("in" if "进" in cam else ("out" if "出" in cam else ("unload" if "仓库" in cam else "")))
     loose_emb = loose.get("emb")
@@ -3004,9 +3014,16 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
     for key, order in orders.items():
         if order["park"] != loose["park"] or not order["times"]:
             continue
+        t_start = order.get("first_weigh_in") or min(order["times"])
+        t_end = order.get("last_weigh_out") or max(order["times"])
         anchor_times = order.get("anchor_times") or order["times"]
         time_diff = min(abs((loose_dt - t).total_seconds()) for t in anchor_times)
-        if time_diff > eff_window:
+        cand_window = (
+            eff_gate_in_window
+            if (loose_dir == "in" and loose_dt <= t_start)
+            else eff_window
+        )
+        if time_diff > cand_window:
             continue
         plate_distance = -1.0
         plate_source = ""
@@ -3033,8 +3050,6 @@ def _match_loose_capture(loose: dict, orders: dict, window_seconds: int,
                if loose_emb is not None else 0.0)
         # 方向时序惩罚：大门进优先归入磅前，大门出优先归出磅后，仓库抓拍优先归入磅~出磅间
         dir_penalty = 0
-        t_start = order.get("first_weigh_in") or min(order["times"])
-        t_end = order.get("last_weigh_out") or max(order["times"])
         if loose_dir == "in":
             if loose_dt > t_end + timedelta(minutes=5):
                 dir_penalty = 10800
@@ -3112,7 +3127,8 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
                         window_seconds: int = 7200,
                         sim_threshold: float = 0.55,
                         sim_margin: float = 0.03,
-                        park_filter: str = "") -> dict:
+                        park_filter: str = "",
+                        gate_in_window_seconds: int | None = None) -> dict:
     """把"未关联图片"里的抓拍归类到时间相近且同一辆车的订单。
 
     背景：NVR 靠自己的车牌识别做图片归档，读不到牌的抓拍全部落进
@@ -3265,7 +3281,8 @@ def assign_loose_orders(conn: sqlite3.Connection, apply_changes: bool = False,
                  "dt": datetime.strptime(capture_time, "%Y-%m-%d %H:%M:%S"),
                  "emb": emb_vec}
         key, evidence, skip_reason = _match_loose_capture(
-            loose, orders, window_seconds, sim_threshold, sim_margin)
+            loose, orders, window_seconds, sim_threshold, sim_margin,
+            gate_in_window_seconds=gate_in_window_seconds)
         if key is None:
             skips[skip_reason] = skips.get(skip_reason, 0) + 1
             continue
@@ -4621,6 +4638,8 @@ def main() -> None:
                         help="参与归类的车型，逗号分隔（默认 truck；空串=不限）")
     parser.add_argument("--loose-window-min", type=int, default=120,
                         help="归类时间窗（分钟）：与订单抓拍时刻的最小距离上限")
+    parser.add_argument("--gate-in-window-min", type=int, default=210,
+                        help="进门抓拍（早于入磅）归类时间窗（分钟），默认 210（3.5 小时）")
     parser.add_argument("--loose-sim", type=float, default=0.55,
                         help="无车牌归类的外观相似度阈值")
     parser.add_argument("--loose-margin", type=float, default=0.03,
@@ -4677,7 +4696,8 @@ def main() -> None:
             types=tuple(t.strip() for t in args.loose_types.split(",") if t.strip()),
             window_seconds=args.loose_window_min * 60,
             sim_threshold=args.loose_sim, sim_margin=args.loose_margin,
-            park_filter=args.park)
+            park_filter=args.park,
+            gate_in_window_seconds=args.gate_in_window_min * 60)
     elif args.assign_gate:
         assign_gate_orders(
             conn, apply_changes=args.apply,

@@ -1370,6 +1370,30 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertIsNone(matched)
         self.assertIn("方向与订单时段矛盾", skip)
 
+        # 进门抓拍归单时间窗放宽至 3.5 小时（210 分钟）：
+        # 1) 早于入磅 3 小时（180 分钟）的同牌大门进 -> 应正常归入该订单；
+        # 2) 早于入磅 4 小时（240 分钟）的大门进 -> 超出 3.5 小时仍拒绝；
+        # 3) 晚于出磅 3 小时的大门进 / 早于入磅 3 小时的大门出 -> 仍拒绝。
+        loose_gate_in_3h = {
+            "park": "P1", "dt": datetime(2026, 12, 18, 5, 10, 0),
+            "plate": "皖KU0123", "lpr_plate": "", "osd_plate": "皖KU0123", "guard_plate": "皖KU0123",
+            "osd_camera": "大门抓拍进", "vehicle_type": "truck", "emb": emb,
+        }
+        m_3h, _ev, skip_3h = build_db._match_loose_capture(loose_gate_in_3h, orders, 7200, 0.55, 0.03)
+        self.assertEqual(m_3h, ("P1", "ORD_MIX"), skip_3h)
+
+        loose_gate_in_4h = dict(loose_gate_in_3h, dt=datetime(2026, 12, 18, 4, 10, 0))
+        m_4h, _ev, _skip = build_db._match_loose_capture(loose_gate_in_4h, orders, 7200, 0.55, 0.03)
+        self.assertIsNone(m_4h)
+
+        loose_gate_out_3h = dict(loose_gate_in_3h, osd_camera="大门抓拍出")
+        m_out, _ev, _skip = build_db._match_loose_capture(loose_gate_out_3h, orders, 7200, 0.55, 0.03)
+        self.assertIsNone(m_out)
+
+        loose_late_in_3h = dict(loose_gate_in_3h, dt=datetime(2026, 12, 18, 12, 40, 0))
+        m_late_in, _ev, _skip = build_db._match_loose_capture(loose_late_in_3h, orders, 7200, 0.55, 0.03)
+        self.assertIsNone(m_late_in)
+
     def test_internal_date_range_filtering(self):
         """内部接口 /api/orders、/api/vehicles、/api/search 支持 date_from/date_to 闭区间查询（含倒序自动交换）。"""
         client = server.app.test_client()
