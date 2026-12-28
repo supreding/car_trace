@@ -1411,8 +1411,8 @@ def _score_item_match_confidence(
       无论环节一律拉低综合可信度（0.30，exempt=False），默认阈值折叠隐藏。
     - 非人脸未检测到车辆（capture_status='no_vehicle'）：
       若未识别/OCR 出任何车牌（plate_final / 高置信 lpr_plate / 底部黑条 osd_plate 均为空），
-      无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.0，exempt=False），默认阈值折叠隐藏；
-      若抓拍环节车牌已明确匹配订单主牌，拉高至高可信（0.90~0.95）避免误拦截，不符则为 0.0。
+      无论环节（含入磅/出磅/质检/抓拍）一律拉低综合可信度（0.10，exempt=False），默认阈值折叠隐藏；
+      若抓拍环节车牌已明确匹配订单主牌，拉高至高可信（0.90~0.95）避免误拦截，不符则为 0.10。
     - 过磅/质检人工环节（入磅/出磅/质检）：
       若明确识别出与订单主车牌不同的车牌（如挂车尾 SY52 / 旁车异牌），拉低综合可信度
       （0.20，exempt=False），确保可被可信度筛选折叠隐藏；其余（检测到单车或漏检但有匹配车牌）
@@ -1482,7 +1482,7 @@ def _score_item_match_confidence(
         and not pf
         and not op
     ):
-        return 0.0, "未检测到车辆且未识别出车牌", False
+        return 0.10, "未检测到车辆且未识别出车牌", False
 
     if stage in ("入磅", "出磅", "质检"):
         # 明确识别出与订单主牌不同的车牌（如 109012612140006 中主牌 皖KM6606 下的 SY52/SY526/SY527）：
@@ -1506,7 +1506,7 @@ def _score_item_match_confidence(
             reason = ("OSD车牌与主牌一致（检测框漏检）" if osd_only
                       else "车牌与订单主牌一致（检测框漏检）")
             return score, reason, False
-        return 0.0, "未检测到车辆", False
+        return 0.10, "未检测到车辆", False
 
     # 未关联图片（无订单上下文）
     oid = item.get("order_id") or ""

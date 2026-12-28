@@ -1110,7 +1110,7 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
              "vehicle_color": "red", "vehicle_color_conf": 1.0, "vehicle_type": "truck"},
             # 人脸照（始终保留）、
             # 未检出车辆但车牌命中订单主牌的抓拍（如 #72241 鲁WYL887 -> 拉高置信度不被拦截）、
-            # 未检出车辆且未识别/OCR 出车牌的照片（无论抓拍/入磅/出磅/质检 -> 0.0 被隐藏）、
+            # 未检出车辆且未识别/OCR 出车牌的照片（无论抓拍/入磅/出磅/质检 -> 0.10 被隐藏）、
             # 以及未检出车辆但有底部黑条 OSD 命中主牌的过磅照（不拉低）
             {"id": 71370, "order_id": "ORD_MIX", "park": "P1", "stage": "人脸",
              "capture_time": "2026-12-18 09:00:00", "osd_camera": "",
@@ -1186,9 +1186,9 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         self.assertIsNone(by_id[71380]["match_confidence"])
         self.assertTrue(by_id[71383]["match_confidence_exempt"])
         self.assertIsNone(by_id[71383]["match_confidence"])
-        # 未检测到车辆且未识别/OCR 出车牌：无论出磅/入磅/质检/抓拍一律拉低为 0.0 可默认折叠
+        # 未检测到车辆且未识别/OCR 出车牌：无论出磅/入磅/质检/抓拍一律拉低为 0.10 可默认折叠
         for cid in (71371, 71373, 71381, 71382):
-            self.assertEqual(by_id[cid]["match_confidence"], 0.0, by_id[cid])
+            self.assertEqual(by_id[cid]["match_confidence"], 0.10, by_id[cid])
             self.assertFalse(by_id[cid]["match_confidence_exempt"], by_id[cid])
         # 入磅/出磅明确识别出异牌（SY52 / SY526）：拉低可信度可折叠
         self.assertFalse(by_id[71375]["match_confidence_exempt"])
@@ -1301,11 +1301,11 @@ class ManualClusteringConstraintsTests(unittest.TestCase):
         for cid in range(201, 206):
             self.assertTrue(q_by_id[cid]["match_confidence_exempt"], q_by_id[cid])
             self.assertIsNone(q_by_id[cid]["match_confidence"], q_by_id[cid])
-        # OB_BIG（自带 5 张 > 4）：异牌 #303 拉低至 0.20，无车无牌入磅 #305 拉低至 0.0 可折叠
+        # OB_BIG（自带 5 张 > 4）：异牌 #303 拉低至 0.20，无车无牌入磅 #305 拉低至 0.10 可折叠
         self.assertFalse(q_by_id[303]["match_confidence_exempt"])
         self.assertLess(q_by_id[303]["match_confidence"], 0.30)
         self.assertFalse(q_by_id[305]["match_confidence_exempt"])
-        self.assertEqual(q_by_id[305]["match_confidence"], 0.0)
+        self.assertEqual(q_by_id[305]["match_confidence"], 0.10)
         mem.close()
 
         # 无车牌归单防线：早于订单入磅 40 分钟的大门出无牌照不得硬塞进该订单
